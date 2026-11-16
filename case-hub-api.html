@@ -389,7 +389,8 @@ function emptyCase() {
  // Installation tab date (the customer may not actually accept this slot).
  confirmGoodsSchedule: "",
  },
- payment: { records: [], note: "", salesApprovalDate: "", salesApprovalBy: "", isLoanCase: false, loReceivedDate: "", loanBank: "", loanApprovedAmount: "", loanRefNo: "",
+ payment: { records: [], note: "", salesApprovalDate: "", salesApprovalBy: "",
+ refund: { hasRefund: false, reason: "", amount: "", date: "", payeeName: "", bankAccount: "", bankName: "", relationship: "" }, isLoanCase: false, loReceivedDate: "", loanBank: "", loanApprovedAmount: "", loanRefNo: "",
  // Management can green-light an install before the usual 60% is collected. It bypasses a
  // payment control, so who approved it and why is recorded alongside the flag itself.
  installOverride: false, overrideApprovedBy: "", overrideDate: "", overrideReason: "" },
@@ -570,6 +571,10 @@ function seqFromId(id, mod) {
 
 const td = (v) => `<td style="border:1px solid #ccc;padding:7px 9px;font-size:12.5px;">${v}</td>`;
 const trHtml = (cells, rowStyle) => `<tr${rowStyle ? ` style="${rowStyle}"` : ""}>${cells.map(td).join("")}</tr>`;
+// Wide reports print on A4 landscape, edge to edge, so the right-hand columns are never cut off.
+function landscapeStyle() {
+ return `<style>@page { size: A4 landscape; margin: 8mm; } @media print { .eternalgy-print-area { padding: 0 !important; } .eternalgy-wide table { font-size: 10px; table-layout: auto; width: 100% !important; } .eternalgy-wide th, .eternalgy-wide td { padding: 4px 5px !important; font-size: 10px !important; word-break: break-word; } .eternalgy-wide tr { page-break-inside: avoid; } }</style>`;
+}
 function styledTable(headers, bodyRowsHtml) {
  const th = headers.map(h => `<th style="border:1px solid #ccc;padding:7px 9px;font-size:12.5px;text-align:left;background:#f4f1ea;">${h}</th>`).join("");
  return `<table style="width:100%;border-collapse:collapse;margin-top:12px;"><thead><tr>${th}</tr></thead><tbody>${bodyRowsHtml}</tbody></table>`;
@@ -1074,12 +1079,12 @@ function buildDepositReportDoc(startDate, endDate, cases) {
  if (notSet) breakdown.push(`NOT SET ${notSet}`);
  return trHtml([`<b>${monthLabel(mk)}</b>`, m.length, res, other.length, breakdown.join(", ") || "-"]);
  }).join("");
- const html = `${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">Deposit Report &nbsp;—&nbsp; ${dateRangeLabel(startDate, endDate)}</h1>
+ const html = `${landscapeStyle()}<div class="eternalgy-wide">${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">Deposit Report &nbsp;—&nbsp; ${dateRangeLabel(startDate, endDate)}</h1>
  <div style="font-size:11px;color:#666;margin-bottom:6px;">*Grouped by Agent. A case with a Special Approval (sales month) date is counted in that date's month.</div>
  ${styledTable(["Customer", "Property", "Deposit Date", "Deposit Amount", "Solar Panel", "Inverter", "Other Items", "Price", "Status"], rows || trHtml(["No cases","","","","","","","",""]))}
  <div style="margin-top:14px;font-size:13px;">Total cases: ${list.length} &nbsp;|&nbsp; Total deposit: ${fmtMoney(total)}${cancelledCount ? ` &nbsp;|&nbsp; Cancelled: ${cancelledCount}` : ""}</div>
  <div style="font-weight:bold;font-size:13px;margin-top:16px;">Monthly Summary (cancelled cases not counted)</div>
- ${styledTable(["Month", "Total Cases", "Residential", "Other Property", "Other Property Breakdown"], summaryRows || trHtml(["-","","","",""]))}`;
+ ${styledTable(["Month", "Total Cases", "Residential", "Other Property", "Other Property Breakdown"], summaryRows || trHtml(["-","","","",""]))}</div>`;
  return { title: `Deposit Report ${startDate}~${endDate}`, html };
 }
 
@@ -1216,12 +1221,12 @@ function buildInstallReportDoc(startDate, endDate, cases) {
  ${styledTable(["Agent", "First Visit Cases", "Residential", "Commercial / Other", "Total Package", "Continue Job Cases"],
  agentSumRows.map(r => trHtml([r.nm, `<b>${r.first}</b>`, r.res, r.com, `<b>${fmtMoney(r.total)}</b>`, r.cont])).join("") +
  trHtml([`<b>TOTAL</b>`, `<b>${agentTot.first}</b>`, agentTot.res, agentTot.com, `<b>${fmtMoney(agentTot.total)}</b>`, agentTot.cont], "background:#E8EEF5;"))}`;
- const html = `${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">Installation Report &nbsp;—&nbsp; ${dateRangeLabel(startDate, endDate)}</h1>
+ const html = `${landscapeStyle()}<div class="eternalgy-wide">${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">Installation Report &nbsp;—&nbsp; ${dateRangeLabel(startDate, endDate)}</h1>
  <div style="font-size:11px;color:#666;margin-bottom:6px;">*A case that needs several visits appears in every month it is worked on. The package price is counted only once, in the month of the FIRST visit; later months show \"-\" and keep the earlier visits (with dates) in the Earlier Visits column. Anything not yet installed (no date, or done after this period) is shown as PENDING and will appear again in the report for the month it gets done.</div>
  ${sections || styledTable(headers, trHtml(["No cases","","","","","","","","","","","",""]))}
  ${summaryHtml}
  ${agentSummaryHtml}
- <div style="margin-top:18px;font-size:13px;border-top:1px solid #ccc;padding-top:8px;">Cases in this report: ${list.length} &nbsp;|&nbsp; Total Value: ${fmtMoney(tot.price)} &nbsp;|&nbsp; Total Collected: ${fmtMoney(tot.collected)} &nbsp;|&nbsp; Balance: ${fmtMoney(tot.balance)}</div>`;
+ <div style="margin-top:18px;font-size:13px;border-top:1px solid #ccc;padding-top:8px;">Cases in this report: ${list.length} &nbsp;|&nbsp; Total Value: ${fmtMoney(tot.price)} &nbsp;|&nbsp; Total Collected: ${fmtMoney(tot.collected)} &nbsp;|&nbsp; Balance: ${fmtMoney(tot.balance)}</div></div>`;
  return { title: `Installation Report ${startDate}~${endDate}`, html };
 }
 
@@ -1737,11 +1742,11 @@ function buildSixtyPaidCountdownReportDoc(cases) {
  inner || trHtml(["No cases", "", "", "", "", "", "", "", "", "", "", "", "", ""]));
  };
  const overdue = rows.filter(x => x.left < 0).length;
- const html = `${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">60%+ Paid &mdash; Installation Countdown &nbsp;—&nbsp; ${fmtDate(today)}</h1>
+ const html = `${landscapeStyle()}<div class="eternalgy-wide">${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">60%+ Paid &mdash; Installation Countdown &nbsp;—&nbsp; ${fmtDate(today)}</h1>
  <div style="font-size:11px;color:#666;margin-bottom:4px;">*Counted from the payment date that took the case to 60% (or 80%). Install should be arranged within ${SIXTY_PAID_INSTALL_DAYS} days. Not yet installed only.</div>
  <div style="font-size:11px;color:#666;margin-bottom:4px;">*Grouped by Region, then District. Within each district the earliest 60% Reached is on top. Overdue in red, 7 days or less in orange.</div>
  ${sections.map(sectionHtml).join("")}
- <div style="margin-top:14px;font-size:13px;">Waiting: ${rows.length} &nbsp;|&nbsp; Residential: ${sections[0].list.length} &nbsp;|&nbsp; Other Property: ${sections[1].list.length} &nbsp;|&nbsp; Overdue: ${overdue}</div>`;
+ <div style="margin-top:14px;font-size:13px;">Waiting: ${rows.length} &nbsp;|&nbsp; Residential: ${sections[0].list.length} &nbsp;|&nbsp; Other Property: ${sections[1].list.length} &nbsp;|&nbsp; Overdue: ${overdue}</div></div>`;
  return { title: `60% Paid Installation Countdown ${fmtDate(today)}`, html };
 }
 
@@ -2160,6 +2165,24 @@ function buildDocLogReportDoc(startDate, endDate, cases, docLogs) {
  return { title: `Document Log ${startDate}~${endDate}`, html };
 }
 
+// Cases ticked "has refund" on the Payment tab (separate from a full package cancellation).
+function buildRefundReportDoc(startDate, endDate, cases) {
+ const hasRefund = (c) => c.payment && c.payment.refund && c.payment.refund.hasRefund;
+ const list = cases.filter(c => hasRefund(c) && (!c.payment.refund.date || inRange(c.payment.refund.date, startDate, endDate)))
+ .sort((a, b) => (a.payment.refund.date || "9999").localeCompare(b.payment.refund.date || "9999"));
+ const rows = list.map(c => {
+ const r = c.payment.refund;
+ return trHtml([c.customerName || "-", agentDisplay(c), r.date ? fmtDate(r.date) : "Date not set", fmtMoney(r.amount), r.reason || "-",
+ r.payeeName || "-", r.relationship || "-", r.bankName || "-", r.bankAccount || "-"], r.date ? "" : "background:#FFF6E8;color:#8A6416;");
+ }).join("");
+ const total = list.reduce((t, c) => t + (Number(c.payment.refund.amount) || 0), 0);
+ const html = `${landscapeStyle()}<div class="eternalgy-wide">${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">Refund Report &nbsp;—&nbsp; ${dateRangeLabel(startDate, endDate)}</h1>
+ <div style="font-size:11px;color:#666;margin-bottom:6px;">*Cases marked "This case has a REFUND" in Payment Status. Refunds with no date yet are always listed (orange).</div>
+ ${styledTable(["Customer", "Agent", "Refund Date", "Refund Amount", "Reason", "Payee Name", "Relationship to Owner", "Bank", "Account No."], rows || trHtml(["No refunds in this range","","","","","","","",""]))}
+ <div style="margin-top:14px;font-size:13px;">Cases: ${list.length} &nbsp;|&nbsp; Total refund: ${fmtMoney(total)}</div></div>`;
+ return { title: `Refund Report ${startDate}~${endDate}`, html };
+}
+
 function buildCancellationReportDoc(startDate, endDate, cases) {
  const list = cases.filter(c => c.cancellation && c.cancellation.isCancelled && inRange(c.cancellation.cancelDate, startDate, endDate));
  const rows = list.map(c => trHtml([c.customerName || "-", agentDisplay(c), fmtMoney(c.pkg.sellingPrice), fmtMoney(c.cancellation.refundAmount), c.cancellation.refundReason || "-", c.cancellation.companyRefundDate ? fmtDateFull(c.cancellation.companyRefundDate) : "Not Refunded"])).join("");
@@ -2194,7 +2217,8 @@ function GlobalPrintStyles() {
  .eternalgy-app-shell { display: none !important; }
  .eternalgy-print-overlay { position: static !important; background: none !important; padding: 0 !important; inset: auto !important; }
  .eternalgy-print-modal { max-height: none !important; overflow: visible !important; box-shadow: none !important; border-radius: 0 !important; }
- .eternalgy-print-area { width: 100%; margin: 0; }
+ .eternalgy-print-area { width: 100%; margin: 0; overflow: visible !important; }
+ .eternalgy-print-modal { max-width: none !important; width: 100% !important; }
  .no-print { display: none !important; }
  }
  `}</style>
@@ -2279,7 +2303,7 @@ function normalizeCase(c) {
  : (c.pkg && Number(c.pkg.discountAmount) > 0) ? [{ id: uid(), description: "Discount", amount: c.pkg.discountAmount }]
  : base.pkg.discountEntries,
  },
- payment: { ...base.payment, ...(c.payment || {}) },
+ payment: { ...base.payment, ...(c.payment || {}), refund: { ...base.payment.refund, ...((c.payment && c.payment.refund) || {}) } },
  seda: { ...base.seda, ...(c.seda || {}), applicationFees: (c.seda && Array.isArray(c.seda.applicationFees)) ? c.seda.applicationFees : [] },
  install: { ...base.install, ...(c.install || {}),
  panel: { ...base.install.panel, ...(c.install && c.install.panel) },
@@ -3693,7 +3717,7 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  };
 
  return (
- <div style={{ display: "flex", flexDirection: "column", gap: 16, maxWidth: 860 }}>
+ <div style={{ display: "flex", flexDirection: "column", gap: 16, maxWidth: 1240 }}>
  {/* Back / title / Save all on one row, sticky at the top of the form so Save is reachable
  without scrolling back up from wherever you are in a long case. */}
  <div style={{ position: "sticky", top: 0, zIndex: 5, background: "#F7F5F0", paddingBottom: 8,
@@ -4286,6 +4310,41 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  </div>
  <button onClick={addPayment} style={{ ...btnGhost, alignSelf: "flex-start" }}><Plus size={13}/> Add Payment Record</button>
  <AdminNote value={c.payment.note} onChange={e => set("payment.note", e.target.value)} />
+
+ {/* Refund: tick to open the form. Feeds the "Refund Report" (separate from Cancellation). */}
+ <div style={{ background: "#FDF3F3", border: "1px solid #F0C9C9", borderRadius: 10, padding: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+ <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 13, fontWeight: 700, color: "#8B3A3A" }}>
+ <input type="checkbox" checked={!!c.payment.refund.hasRefund} onChange={e => set("payment.refund.hasRefund", e.target.checked)} />
+ This case has a REFUND
+ </label>
+ {c.payment.refund.hasRefund && (
+ <>
+ <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10 }}>
+ <Field label="Refund Amount (RM)">
+ <NumberInput value={c.payment.refund.amount} onChange={e => set("payment.refund.amount", e.target.value)} placeholder="0" />
+ </Field>
+ <Field label="Refund Date">
+ <DateInputDMY value={c.payment.refund.date} onChange={e => set("payment.refund.date", e.target.value)} />
+ </Field>
+ <Field label="Payee Name (receiver)">
+ <TextInput value={c.payment.refund.payeeName} onChange={e => set("payment.refund.payeeName", e.target.value)} placeholder="Name of person receiving the refund" />
+ </Field>
+ <Field label="Relationship to Owner">
+ <TextInput value={c.payment.refund.relationship} onChange={e => set("payment.refund.relationship", e.target.value)} placeholder="Self / Spouse / Son / Company..." />
+ </Field>
+ <Field label="Bank Name">
+ <TextInput value={c.payment.refund.bankName} onChange={e => set("payment.refund.bankName", e.target.value)} placeholder="Maybank / CIMB..." />
+ </Field>
+ <Field label="Bank Account No.">
+ <TextInput value={c.payment.refund.bankAccount} onChange={e => set("payment.refund.bankAccount", e.target.value)} placeholder="Account No." />
+ </Field>
+ </div>
+ <Field label="Refund Reason">
+ <TextArea value={c.payment.refund.reason} onChange={e => set("payment.refund.reason", e.target.value)} placeholder="Why is this being refunded?" />
+ </Field>
+ </>
+ )}
+ </div>
  </>
  )}
 
@@ -5056,6 +5115,16 @@ function CaseDetailReadOnly({ c, isAgentView, logDoc, actorName }) {
  </div>
  ) : <Empty text="No Payment Records" />}
  <AdminNote value={c.payment.note} readOnly />
+ {c.payment.refund && c.payment.refund.hasRefund && (
+ <div style={{ background: "#FDF3F3", border: "1px solid #F0C9C9", borderRadius: 10, padding: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+ <div style={{ fontSize: 12, fontWeight: 700, color: "#8B3A3A" }}>REFUND</div>
+ <Info label="Refund Amount" value={fmtMoney(c.payment.refund.amount)} mono />
+ <Info label="Refund Date" value={c.payment.refund.date ? fmtDateFull(c.payment.refund.date) : "-"} mono />
+ <Info label="Payee" value={`${c.payment.refund.payeeName || "-"}${c.payment.refund.relationship ? ` (${c.payment.refund.relationship})` : ""}`} />
+ <Info label="Bank" value={`${c.payment.refund.bankName || "-"} ${c.payment.refund.bankAccount || ""}`} mono />
+ <Info label="Reason" value={c.payment.refund.reason || "-"} />
+ </div>
+ )}
  </>
  )}
 
@@ -5434,6 +5503,9 @@ function Dashboard({ cases, itemDirectory, docLogs, agentDirectory, deliveryOrde
  </ReportGroup>
  <ReportGroup label="Cancelled Packages" color={DEPT.cancellation.color}>
  <ReportBtn onClick={() => printReport(buildCancellationReportDoc(rangeStart, rangeEnd, reportCases))}> Cancellation Report</ReportBtn>
+ </ReportGroup>
+ <ReportGroup label="Refund" color={DEPT.payment.color}>
+ <ReportBtn onClick={() => printReport(buildRefundReportDoc(rangeStart, rangeEnd, reportCases))}>Refund Report</ReportBtn>
  </ReportGroup>
  <ReportGroup label="Document Log" color="#6B4E9E">
  <ReportBtn onClick={() => printReport(buildDocLogReportDoc(rangeStart, rangeEnd, reportCases, docLogs))}> Document LogQuotation / Invoice </ReportBtn>
@@ -6121,7 +6193,7 @@ function CRMApp({ initialOperator, onSignOut }) {
  </div>
  </div>
 
- <div style={{ flex: 1, padding: "24px", maxWidth: 1100, margin: "0 auto", width: "100%" }}>
+ <div style={{ flex: 1, padding: "24px", maxWidth: 1400, margin: "0 auto", width: "100%" }}>
  <PrintContext.Provider value={setPrintDoc}>
  {role === "admin" ? (
  <AdminArea
