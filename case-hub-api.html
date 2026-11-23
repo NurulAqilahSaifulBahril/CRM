@@ -45,6 +45,7 @@ const Zap = (p) => <Icon {...p}><path d="M13 2 4 14h7l-1 8 9-12h-7z" /></Icon>;
 const Wrench = (p) => <Icon {...p}><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.8 2.8-2-2z" /></Icon>;
 const ShieldCheck = (p) => <Icon {...p}><path d="M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z" /><path d="m9 12 2 2 4-4" /></Icon>;
 const PenLine = (p) => <Icon {...p}><path d="M12 20h9" /><path d="M16.4 3.6a2 2 0 0 1 2.8 2.8L7 18.6 3 19.6l1-4z" /></Icon>;
+const MessageCircle = (p) => <Icon {...p}><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22z" /></Icon>;
 const Link2 = (p) => <Icon {...p}><rect x="2" y="9" width="8" height="6" rx="2.5" /><rect x="14" y="9" width="8" height="6" rx="2.5" /><path d="M10 12h4" /></Icon>;
 const Users = (p) => <Icon {...p}><circle cx="9" cy="8" r="3.2" /><path d="M3 20c0-3.5 2.7-6 6-6s6 2.5 6 6" /><circle cx="17.5" cy="9" r="2.6" /><path d="M15.5 14.2c2.7.3 4.5 2.6 4.5 5.8" /></Icon>;
 const CheckCircle2 = (p) => <Icon {...p}><circle cx="12" cy="12" r="9" /><path d="m8.5 12 2.5 2.5 5-5" /></Icon>;
@@ -3592,6 +3593,23 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  // fully independent — submitting one never touches the other.
  const referralLinkFor = (entryId) => typeof window !== "undefined"
  ? `${window.location.origin}${window.location.pathname}#ref=${c.id}:${entryId}` : "";
+ // Opens WhatsApp to the case's agent with the referrer's link ready to forward. The link only
+ // works once that referral entry is saved — before that the server has nothing to find.
+ const agentPhone = agentPhoneFor(c, agentDirectory);
+ // The referral form looks the entry up in the database, so a link for an entry that only exists
+ // on this screen (not saved yet) shows "not valid" to whoever opens it.
+ const isReferralEntrySaved = (entryId) => !!(initial && initial.referral && initial.referral.hasReferral
+ && Array.isArray(initial.referral.entries) && initial.referral.entries.some(e => e.id === entryId));
+ const sendReferralLinkToAgent = (entry, idx) => {
+ if (!isReferralEntrySaved(entry.id)) { alert("Please save the case first — this referral link won't work until it is saved."); return; }
+ const text = [
+ `Hi ${c.agentName || ""}, please forward this link to the referrer for ${c.customerName || caseNo}.`,
+ "",
+ "Below is the link to the form:",
+ referralLinkFor(entry.id),
+ ].join("\n");
+ openWhatsApp(agentPhone, text);
+ };
  const copyReferralLink = (entryId) => {
  const link = referralLinkFor(entryId);
  const flash = (msg) => { setLinkCopiedId(`${entryId}:${msg}`); setTimeout(() => setLinkCopiedId(""), 2000); };
@@ -4689,6 +4707,7 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  {c.referral.entries.map((entry, idx) => {
  const link = referralLinkFor(entry.id);
  const copiedMsg = linkCopiedId.startsWith(`${entry.id}:`) ? linkCopiedId.slice(entry.id.length + 1) : "";
+ const linkReady = isReferralEntrySaved(entry.id);
  return (
  <div key={entry.id} style={{ border: "1px solid #E9E4D8", borderRadius: 12, padding: 14, display: "flex", flexDirection: "column", gap: 12 }}>
  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -4721,16 +4740,28 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  <div style={{ background: "#F0F6FB", border: "1px solid #CFE2F0", borderRadius: 10, padding: 12 }}>
  <div style={{ fontSize: 11.5, fontWeight: 700, color: "#2C5F8A", marginBottom: 6 }}> Referral Link</div>
  <div style={{ fontSize: 12, color: "#6B7686", marginBottom: 8 }}>
- ICTINEmail—— case
+ The referrer fills in their IC, TIN, email and own bank account through this link. It is only for this case and this referrer.
  </div>
+ {!linkReady && (
+ <div style={{ background: "#FFF6E8", border: "1px solid #E8C87A", borderRadius: 8,
+ padding: "7px 10px", fontSize: 12, color: "#8A6416", marginBottom: 8 }}>
+ Save the case first — this link won't open until the case is saved.
+ </div>
+ )}
  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
  <input readOnly value={link} onFocus={e => e.target.select()}
  style={{ flex: 1, minWidth: 220, padding: "8px 10px", borderRadius: 8, border: "1px solid #CFE2F0",
- fontSize: 12, fontFamily: "'IBM Plex Mono', monospace", background: "#fff" }} />
- <button onClick={() => copyReferralLink(entry.id)} style={{ ...btnGhost, padding: "8px 12px" }}>
- <Link2 size={13} /> 
+ fontSize: 12, fontFamily: "'IBM Plex Mono', monospace", background: "#fff", opacity: linkReady ? 1 : 0.5 }} />
+ <button onClick={() => copyReferralLink(entry.id)} disabled={!linkReady}
+ style={{ ...btnGhost, padding: "8px 12px", opacity: linkReady ? 1 : 0.45, cursor: linkReady ? "pointer" : "not-allowed" }}>
+ <Link2 size={13} /> Copy Link
  </button>
- {copiedMsg && <span style={{ fontSize: 11.5, color: "#3C8C63" }}>{copiedMsg}</span>}
+ <button onClick={() => sendReferralLinkToAgent(entry, idx)} disabled={!agentPhone || !linkReady}
+ title={!linkReady ? "Save the case first" : agentPhone ? `WhatsApp this link to ${c.agentName}` : "No phone number for this agent in Agent Name List"}
+ style={{ ...btnGhost, padding: "8px 12px", color: "#1F7A4D", borderColor: "#A9D8BE", opacity: agentPhone && linkReady ? 1 : 0.45, cursor: agentPhone && linkReady ? "pointer" : "not-allowed" }}>
+ <MessageCircle size={13} /> Send to Agent
+ </button>
+ {copiedMsg &&<span style={{ fontSize: 11.5, color: "#3C8C63" }}>{copiedMsg}</span>}
  </div>
  </div>
 
@@ -5617,37 +5648,63 @@ function CaseMiniList({ list, emptyText }) {
 
 /* ---------- App shell ---------- */
 
-function ReferralSubmitView({ presetCaseId, presetEntryId, cases, onSubmit }) {
- const presetCase = presetCaseId ? cases.find(x => x.id === presetCaseId && x.referral && x.referral.hasReferral && x.referral.entries.length > 0) : null;
- // The link carries which specific referral entry this is (#1, #2…) — falls back to the first
- // entry for an old link saved before entries existed, so nothing already handed out breaks.
- const presetEntry = presetCase ? (presetCase.referral.entries.find(e => e.id === presetEntryId) || presetCase.referral.entries[0]) : null;
- const [foundCase, setFoundCase] = useState(presetCase || null);
- const [entryId, setEntryId] = useState(presetEntry ? presetEntry.id : "");
- const [manualCode, setManualCode] = useState("");
- const [notFound, setNotFound] = useState(false);
- const [name, setName] = useState((presetEntry && presetEntry.name) || "");
- const [ic, setIc] = useState((presetEntry && presetEntry.ic) || "");
- const [tin, setTin] = useState((presetEntry && presetEntry.tin) || "");
- const [email, setEmail] = useState((presetEntry && presetEntry.email) || "");
- const [regDate, setRegDate] = useState((presetEntry && presetEntry.date) || todayISO());
- const [bankName, setBankName] = useState((presetEntry && presetEntry.bankName) || "");
- const [bankAccountNo, setBankAccountNo] = useState((presetEntry && presetEntry.bankAccountNo) || "");
- const [bankAccountHolder, setBankAccountHolder] = useState((presetEntry && presetEntry.bankAccountHolder) || "");
+// The referrer has no staff account, so this page never loads the CRM's data. It talks to two
+// server routes that can only read or update this one referral entry; the lock and the
+// submission limit are enforced there, not here.
+async function referralApi(route, body) {
+ const res = await fetch(`/api/referral/${route}`, {
+ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+ });
+ const json = await res.json().catch(() => ({}));
+ return { ok: res.ok, status: res.status, json };
+}
+
+function ReferralSubmitView({ presetCaseId, presetEntryId }) {
+ // The link itself says which case and which referrer — there is no case-code lookup.
+ const ref = { caseId: presetCaseId || "", entryId: presetEntryId || "" };
+ const [data, setData] = useState(null); // the server's view of this entry
+ const [loading, setLoading] = useState(!!presetCaseId);
+ const [connectionFailed, setConnectionFailed] = useState(false);
+ const [name, setName] = useState("");
+ const [ic, setIc] = useState("");
+ const [tin, setTin] = useState("");
+ const [email, setEmail] = useState("");
+ const [regDate, setRegDate] = useState(todayISO());
+ const [bankName, setBankName] = useState("");
+ const [bankAccountNo, setBankAccountNo] = useState("");
+ const [bankAccountHolder, setBankAccountHolder] = useState("");
  const [submitted, setSubmitted] = useState(false);
  const [editingAgain, setEditingAgain] = useState(false);
- const foundEntry = foundCase ? (foundCase.referral.entries.find(e => e.id === entryId) || null) : null;
+ const [saving, setSaving] = useState(false);
+ const [saveError, setSaveError] = useState("");
+
+ const fillFrom = (view) => {
+ const e = view.entry || {};
+ setName(e.name || ""); setIc(e.ic || ""); setTin(e.tin || ""); setEmail(e.email || "");
+ setRegDate(e.date || todayISO());
+ setBankName(e.bankName || ""); setBankAccountNo(e.bankAccountNo || ""); setBankAccountHolder(e.bankAccountHolder || "");
+ };
+
+ useEffect(() => {
+ if (!presetCaseId) return;
+ referralApi("get", ref).then(r => {
+ if (r.ok) { setData(r.json); fillFrom(r.json); }
+ else setConnectionFailed(r.status !== 404);
+ }).catch(() => setConnectionFailed(true))
+ .finally(() => setLoading(false));
+ }, []);
 
  const shell = (children) => (
  <div style={{ minHeight: "100vh", background: "#F7F5F0", fontFamily: "'Inter', sans-serif", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
  <style>{`@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600;700&family=Inter:wght@400;500;600;700&display=swap');`}</style>
  <div style={{ background: "#fff", border: "1px solid #E9E4D8", borderRadius: 16, padding: 28, maxWidth: 440, width: "100%" }}>
  <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
- <div style={{ width: 34, height: 34, borderRadius: 9, background: "linear-gradient(135deg,#C89B3C,#0B2A4A)", display: "flex", alignItems: "center", justifyContent: "center" }}>
- <Sun size={18} color="#fff" />
+ {/* The logo is white, so it sits on a navy tile to show up on this white card. */}
+ <div style={{ height: 34, padding: "0 8px", borderRadius: 9, background: "#0B2A4A", display: "flex", alignItems: "center", justifyContent: "center" }}>
+ <img src={LOGO_MARK} alt="Eternalgy" style={{ height: 22, width: "auto", display: "block" }} />
  </div>
  <div>
- <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontWeight: 700, fontSize: 15 }}>Eternalgy Sdn. Bhd.</div>
+ <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontWeight: 700, fontSize: 15 }}>Eternalgy Case Hub</div>
  <div style={{ fontSize: 11, color: "#9AA2AD" }}> Referral Bank Details</div>
  </div>
  </div>
@@ -5656,48 +5713,33 @@ function ReferralSubmitView({ presetCaseId, presetEntryId, cases, onSubmit }) {
  </div>
  );
 
- if (!foundCase || !foundEntry) {
- const lookup = () => {
- const code = manualCode.trim().toUpperCase();
- const match = cases.find(x => ((x.caseNumber || x.id.slice(0, 6).toUpperCase()) === code) && x.referral && x.referral.hasReferral && x.referral.entries.length > 0);
- if (match) {
- // The manual "Case Code" fallback has no way to say which referral entry it means, so it
- // always lands on the first one — the specific #1/#2 link is the normal, precise path.
- const entry = match.referral.entries[0];
- setFoundCase(match);
- setEntryId(entry.id);
- setName(entry.name || "");
- setIc(entry.ic || "");
- setTin(entry.tin || "");
- setEmail(entry.email || "");
- setRegDate(entry.date || todayISO());
- setBankName(entry.bankName || "");
- setBankAccountNo(entry.bankAccountNo || "");
- setBankAccountHolder(entry.bankAccountHolder || "");
- setNotFound(false);
- } else {
- setNotFound(true);
- }
- };
+ if (loading) return shell(<div style={{ fontSize: 13, color: "#6B7686", textAlign: "center", padding: "20px 0" }}>Loading…</div>);
+
+ if (!data) {
  return shell(
- <>
- <div style={{ fontSize: 13.5, color: "#1B2430", marginBottom: 4, fontWeight: 600 }}>
- {presetCaseId ? "Link expired" : "Referral Portal"}
+ <div style={{ textAlign: "center", padding: "12px 0" }}>
+ <div style={{ fontSize: 14, color: "#1B2430", marginBottom: 6, fontWeight: 600 }}>
+ {connectionFailed ? "Could not load this form" : "This link is not valid"}
  </div>
- <div style={{ fontSize: 12.5, color: "#6B7686", marginBottom: 14, lineHeight: 1.6 }}>
- Enter the Case Code given to you by Eternalgy Admin to continue. It looks like <b>3YFZ4V</b>.
+ <div style={{ fontSize: 12.5, color: "#6B7686", lineHeight: 1.6 }}>
+ {connectionFailed
+ ? "Please check your internet connection and open the link again."
+ : "Please ask your agent or Eternalgy Admin to send you a new referral link."}
  </div>
- <Field label="Case Code">
- <TextInput value={manualCode} onChange={e => setManualCode(e.target.value)} placeholder="e.g. 3YFZ4V" />
- </Field>
- {notFound && <div style={{ fontSize: 12, color: "#C24141", marginTop: 6 }}>Case not found. Please check the code with Admin.</div>}
- <button onClick={lookup} disabled={!manualCode.trim()}
- style={{ ...btnPrimary, width: "100%", justifyContent: "center", marginTop: 14, opacity: manualCode.trim() ? 1 : 0.45, cursor: manualCode.trim() ? "pointer" : "not-allowed" }}>
- <Search size={14} /> Find
- </button>
- </>
+ </div>
  );
  }
+
+ // Which job this form is for, so the referrer (or the agent filling it in for them) can see at
+ // a glance it's the right one.
+ const jobInfo = (
+ <div style={{ background: "#F0F6FB", border: "1px solid #CFE2F0", borderRadius: 8,
+ padding: "9px 12px", fontSize: 12.5, color: "#1B2430", marginBottom: 14, lineHeight: 1.7, textAlign: "left" }}>
+ <div><span style={{ color: "#6B7686" }}>Case:</span> <b>CASE-{data.caseNumber}</b></div>
+ {data.customerName && <div><span style={{ color: "#6B7686" }}>Customer:</span> <b>{data.customerName}</b></div>}
+ {data.agentName && <div><span style={{ color: "#6B7686" }}>Agent:</span> {data.agentName}</div>}
+ </div>
+ );
 
  const missingFields = [
  !name.trim() && "Full Name",
@@ -5708,36 +5750,29 @@ function ReferralSubmitView({ presetCaseId, presetEntryId, cases, onSubmit }) {
  !bankAccountNo.trim() && "Bank Account No.",
  !bankAccountHolder.trim() && "Account Holder Name",
  ].filter(Boolean);
- const canSubmit = missingFields.length === 0;
+ const canSubmit = missingFields.length === 0 && !saving;
 
- const MAX_SUBMITS = 5;
- const usedSubmits = Number(foundEntry.submitCount) || 0;
+ const MAX_SUBMITS = data.maxSubmits || 5;
+ const usedSubmits = Number(data.submitCount) || 0;
  const attemptsLeft = MAX_SUBMITS - usedSubmits;
- // Admin can lock a referral once the details are confirmed correct — this blocks further
- // submissions outright, independent of how many attempts were left. Locking one entry has no
- // effect on any other referral entry the same case might have.
- const isLocked = !!foundEntry.locked;
+ const isLocked = !!data.locked;
 
- const handleSubmit = () => {
+ const handleSubmit = async () => {
  if (!canSubmit || attemptsLeft <= 0 || isLocked) return;
- // Each submission replaces the previous one outright for THIS entry only — every other
- // referral entry on the case is left exactly as it was.
- const updated = { ...foundCase, referral: { ...foundCase.referral,
- entries: foundCase.referral.entries.map(e => e.id === entryId ? {
- ...e, name, ic, tin, email, date: regDate,
- bankName, bankAccountNo, bankAccountHolder,
- bankSubmittedAt: todayISO(),
- submitCount: usedSubmits + 1,
- } : e),
- } };
- onSubmit(updated);
- setFoundCase(updated);
- setSubmitted(true);
+ setSaving(true);
+ setSaveError("");
+ try {
+ const r = await referralApi("submit", { ref, fields: {
+ name, ic, tin, email, date: regDate, bankName, bankAccountNo, bankAccountHolder } });
+ if (r.ok) { setData(r.json); setSubmitted(true); setEditingAgain(false); }
+ else setSaveError(r.json.error || "Could not save. Please try again.");
+ } catch { setSaveError("Could not connect. Your details were NOT saved — please try again."); }
+ setSaving(false);
  };
 
  // Show the confirmation after submitting, but let the referrer correct a mistake while they
  // still have attempts left — a wrong account number is far more costly to fix afterwards.
- if (submitted || isLocked || (foundEntry.bankSubmittedAt && !editingAgain)) {
+ if (submitted || isLocked || (data.bankSubmittedAt && !editingAgain)) {
  const noneLeft = attemptsLeft <= 0 || isLocked;
  return shell(
  <div style={{ textAlign: "center", padding: "16px 0" }}>
@@ -5748,16 +5783,17 @@ function ReferralSubmitView({ presetCaseId, presetEntryId, cases, onSubmit }) {
  <div style={{ fontSize: 13, color: "#6B7686", marginBottom: 10 }}>
  {submitted
  ? "Thank you — your details have been sent to Eternalgy."
- : foundEntry.bankSubmittedAt
- ? `Submitted on ${fmtDate(foundEntry.bankSubmittedAt)}.`
+ : data.bankSubmittedAt
+ ? `Submitted on ${fmtDate(data.bankSubmittedAt)}.`
  : "These details have been confirmed by Eternalgy Admin."}
  </div>
  <div style={{ background: "#FBFAF6", border: "1px solid #F0ECE1", borderRadius: 8,
  padding: "10px 12px", fontSize: 12, color: "#6B7686", textAlign: "left", marginBottom: 12 }}>
- <div><b>Bank:</b> {foundEntry.bankName || "-"}</div>
- <div><b>Account No:</b> {foundEntry.bankAccountNo || "-"}</div>
- <div><b>Account Holder:</b> {foundEntry.bankAccountHolder || "-"}</div>
+ <div><b>Bank:</b> {data.entry.bankName || "-"}</div>
+ <div><b>Account No:</b> {data.entry.bankAccountNo || "-"}</div>
+ <div><b>Account Holder:</b> {data.entry.bankAccountHolder || "-"}</div>
  </div>
+ {jobInfo}
  {isLocked ? (
  <div style={{ fontSize: 12, color: "#C24141" }}>
  These details have been confirmed and locked by Eternalgy. Please contact Admin if anything needs to change.
@@ -5782,20 +5818,21 @@ function ReferralSubmitView({ presetCaseId, presetEntryId, cases, onSubmit }) {
 
  return shell(
  <>
- <div style={{ fontSize: 14, color: "#1B2430", marginBottom: 6, fontWeight: 600 }}>
- Referral Bank Details
- </div>
+ {jobInfo}
  <div style={{ fontSize: 12.5, color: "#6B7686", marginBottom: 16, lineHeight: 1.6 }}>
  Please complete all required fields so Eternalgy can process your referral commission.<br/>
  <span style={{ color: "#C24141" }}>⚠️ Payment is only made to the referrer's own account — the account holder name must match your own name. Third-party accounts are not accepted.</span>
  </div>
- {(Number(foundEntry.submitCount) || 0) > 0 && (
+ {usedSubmits > 0 && (
  <div style={{ background: "#FFF6E8", border: "1px solid #E8C87A", borderRadius: 8,
  padding: "8px 12px", fontSize: 12, color: "#8A6416", marginBottom: 14 }}>
  You are updating your details. This will replace what you submitted before.
  You have {attemptsLeft} {attemptsLeft === 1 ? "submission" : "submissions"} left.
  </div>
  )}
+ <div style={{ fontSize: 14, color: "#1B2430", marginBottom: 10, fontWeight: 600 }}>
+ Referral Bank Details
+ </div>
  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
  <Field label="Full Name">
  <TextInput value={name} onChange={e => setName(e.target.value)} placeholder="IC Same as IC name" />
@@ -5825,15 +5862,21 @@ function ReferralSubmitView({ presetCaseId, presetEntryId, cases, onSubmit }) {
  <TextInput value={bankAccountHolder} onChange={e => setBankAccountHolder(e.target.value)} placeholder="IC Same as IC name" />
  </Field>
  </div>
- {!canSubmit && (
+ {missingFields.length > 0 && (
  <div style={{ background: "#FBEAEA", border: "1px solid #E3A9A9", borderRadius: 8,
  padding: "9px 12px", fontSize: 12, color: "#8B3A3A", marginTop: 14 }}>
  Please fill in: {missingFields.join(", ")}
  </div>
  )}
+ {saveError && (
+ <div style={{ background: "#FBEAEA", border: "1px solid #E3A9A9", borderRadius: 8,
+ padding: "9px 12px", fontSize: 12, color: "#8B3A3A", marginTop: 14 }}>
+ {saveError}
+ </div>
+ )}
  <button onClick={handleSubmit} disabled={!canSubmit}
  style={{ ...btnPrimary, width: "100%", justifyContent: "center", marginTop: 12, opacity: canSubmit ? 1 : 0.45, cursor: canSubmit ? "pointer" : "not-allowed" }}>
- <Save size={14} /> Submit
+ <Save size={14} /> {saving ? "Saving…" : "Submit"}
  </button>
  </>
  );
@@ -6082,23 +6125,9 @@ function CRMApp({ initialOperator, onSignOut }) {
  const deletedCases = cases.filter(c => c.deletedAt).sort((a, b) => (b.deletedAt || "").localeCompare(a.deletedAt || ""));
 
  const hash = typeof window !== "undefined" ? window.location.hash : "";
- // New links carry both the case and which referral entry (#1, #2…): #ref=<caseId>:<entryId>.
- // An older link saved before entries existed has no colon — ReferralSubmitView falls back to
- // that case's first entry for those, so nothing already handed out breaks.
- const refMatch = hash.match(/^#ref=([^:]+)(?::(.+))?$/);
- const isReferralPortal = hash === "#referral" || !!refMatch;
- if (isReferralPortal) {
- return (
- <ReferralSubmitView
- presetCaseId={refMatch ? decodeURIComponent(refMatch[1]) : null}
- presetEntryId={refMatch && refMatch[2] ? decodeURIComponent(refMatch[2]) : null}
- cases={liveCases}
- onSubmit={(updated) => persistOne(updated, cases.map(c => c.id === updated.id ? updated : c))}
- />
- );
- }
  // Agents log into this with their own name + password (set by Admin in Agent Name List) — no
- // staff account involved, same no-login-required route as the Referral portal above.
+ // staff account involved. (Referral links never reach here; App sends them straight to
+ // ReferralSubmitView.)
  if (hash === "#agent") {
  return <AgentPortalView agentDirectory={agentDirectory} cases={liveCases} logDoc={logDoc} />;
  }
@@ -6172,9 +6201,7 @@ function CRMApp({ initialOperator, onSignOut }) {
  {/* top bar */}
  <div style={{ background: "#0B2A4A", padding: "14px 24px", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
- <div style={{ width: 34, height: 34, borderRadius: 9, background: "linear-gradient(135deg,#C89B3C,#0B2A4A)", display: "flex", alignItems: "center", justifyContent: "center" }}>
- <Sun size={18} color="#fff" />
- </div>
+ <img src={LOGO_MARK} alt="Eternalgy" style={{ height: 34, width: "auto", display: "block" }} />
  <div>
  <div style={{ fontFamily: "'Space Grotesk', sans-serif", color: "#fff", fontWeight: 700, fontSize: 15.5, lineHeight: 1.1 }}>Eternalgy Case Hub</div>
  <div style={{ color: "#B9C4D6", fontSize: 11 }}> </div>
@@ -7974,6 +8001,13 @@ function App() {
  else if (JSON.stringify(operatorFromAccount(live)) !== JSON.stringify(operator)) signIn(live);
  }, [adminDirectory, operator, signIn, signOut]);
 
+ // The referral form loads none of the CRM data — it talks only to /api/referral/*.
+ const refHash = hash.match(/^#ref=([^:]+)(?::(.+))?$/);
+ if (refHash || hash === "#referral") {
+ return <ReferralSubmitView
+ presetCaseId={refHash ? decodeURIComponent(refHash[1]) : null}
+ presetEntryId={refHash && refHash[2] ? decodeURIComponent(refHash[2]) : null} />;
+ }
  if (isPortal) return <CRMApp />;
  if (adminDirectory === null) {
  return <div style={{ padding: 40, fontFamily: "'Inter', sans-serif", color: "#6B7686" }}>Loading…</div>;

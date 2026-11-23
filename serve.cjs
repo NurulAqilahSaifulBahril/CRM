@@ -335,6 +335,119 @@ function handleLogout(req, res) {
   sendJson(res, 200, { ok: true });
 }
 
+// ---------- Referral bank-details form (no staff login) ----------
+// Referrers open their link on their own phone with no staff account, so they can't use the
+// /api/pg/* routes. These two routes are the only door they get: each one touches exactly one
+// referral entry on one case, and the server — not the browser — enforces the lock and the
+// submission limit. The case id + entry id in the link are random, so the link itself is the key
+// — there is no lookup by case code, since short codes are easy to guess.
+const REFERRAL_MAX_SUBMITS = 5;
+const REFERRAL_FIELDS = ['name', 'ic', 'tin', 'email', 'date', 'bankName', 'bankAccountNo', 'bankAccountHolder'];
+const REFERRAL_REQUIRED = ['name', 'ic', 'email', 'date', 'bankName', 'bankAccountNo', 'bankAccountHolder'];
+
+function referralEntries(c) {
+  const r = c && c.referral;
+  if (!r || !r.hasReferral) return [];
+  if (Array.isArray(r.entries)) return r.entries;
+  // A case saved before referrals had entries kept one flat set of fields.
+  const hadOldData = r.name || r.ic || r.bankName || r.bankAccountNo || r.bankSubmittedAt || r.tin || r.email;
+  return hadOldData ? [{ ...r, id: '' }] : [];
+}
+
+async function loadCaseRow(cfg, sql, params) {
+  const out = await runSql(cfg, sql, params);
+  const row = (out.rows || [])[0];
+  return row ? (typeof row.data === 'string' ? JSON.parse(row.data) : row.data) : null;
+}
+
+// ref is { caseId, entryId } from the link.
+async function resolveReferral(cfg, ref) {
+  if (!ref || typeof ref.caseId !== 'string' || !ref.caseId) return null;
+  const c = await loadCaseRow(cfg, `select data from case_hub_records where bucket = 'cases' and id = $1`, [ref.caseId]);
+  if (!c || c.deletedAt) return null;
+  const entries = referralEntries(c);
+  if (!entries.length) return null;
+  // An old link with no entry id falls back to the first entry.
+  const entry = (ref.entryId && entries.find(e => e.id === ref.entryId)) || entries[0];
+  return { c, entry };
+}
+
+// What the form shows: which job this is for (case, customer, agent), plus this one entry's own
+// details. Nothing else on the case leaves the server.
+function referralView({ c, entry }) {
+  const out = {};
+  REFERRAL_FIELDS.forEach(f => { out[f] = entry[f] || ''; });
+  return {
+    caseNumber: c.caseNumber || String(c.id).slice(0, 6).toUpperCase(),
+    customerName: c.customerName || '',
+    agentName: c.agentName || '',
+    submitCount: Number(entry.submitCount) || 0,
+    maxSubmits: REFERRAL_MAX_SUBMITS,
+    locked: !!entry.locked,
+    bankSubmittedAt: entry.bankSubmittedAt || '',
+    entry: out,
+  };
+}
+
+async function handleReferralGet(req, res) {
+  const cfg = currentPgConfig();
+  if (!cfg.configured) return sendJson(res, 503, { error: 'PG proxy not configured on server' });
+  let payload;
+  try { payload = await readJsonBody(req); } catch (e) { return sendJson(res, 400, { error: 'Invalid JSON body' }); }
+  try {
+    const found = await resolveReferral(cfg, payload);
+    if (!found) return sendJson(res, 404, { error: 'Not found' });
+    sendJson(res, 200, referralView(found));
+  } catch (e) {
+    console.error('referral get failed', e.message);
+    sendJson(res, 502, { error: 'Could not load. Please try again.' });
+  }
+}
+
+async function handleReferralSubmit(req, res) {
+  const cfg = currentPgConfig();
+  if (!cfg.configured) return sendJson(res, 503, { error: 'PG proxy not configured on server' });
+  let payload;
+  try { payload = await readJsonBody(req); } catch (e) { return sendJson(res, 400, { error: 'Invalid JSON body' }); }
+  const fields = (payload && payload.fields) || {};
+  const clean = {};
+  for (const f of REFERRAL_FIELDS) {
+    const v = fields[f] == null ? '' : String(fields[f]).trim();
+    if (v.length > 200) return sendJson(res, 400, { error: `${f} is too long` });
+    clean[f] = v;
+  }
+  const missing = REFERRAL_REQUIRED.filter(f => !clean[f]);
+  if (missing.length) return sendJson(res, 400, { error: `Missing: ${missing.join(', ')}` });
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean.date)) return sendJson(res, 400, { error: 'Invalid date' });
+  try {
+    const found = await resolveReferral(cfg, payload && payload.ref);
+    if (!found) return sendJson(res, 404, { error: 'Not found' });
+    const { c, entry } = found;
+    if (entry.locked) return sendJson(res, 409, { error: 'These details have been locked by Eternalgy.' });
+    const used = Number(entry.submitCount) || 0;
+    if (used >= REFERRAL_MAX_SUBMITS) return sendJson(res, 409, { error: 'No submissions left.' });
+    const updatedEntry = { ...entry, ...clean, bankSubmittedAt: new Date().toISOString().slice(0, 10), submitCount: used + 1 };
+    let referral;
+    if (Array.isArray(c.referral.entries)) {
+      referral = { ...c.referral, entries: c.referral.entries.map(e => (e === entry ? updatedEntry : e)) };
+    } else {
+      // Move an old flat referral into the entries list, the same shape the CRM migrates it to.
+      const { hasReferral, note } = c.referral;
+      updatedEntry.id = crypto.randomBytes(6).toString('base64url').toLowerCase().slice(0, 8);
+      referral = { hasReferral: !!hasReferral, note: note || '', entries: [updatedEntry] };
+    }
+    const record = { ...c, referral };
+    await runSql(cfg,
+      `update case_hub_records set data = $2::jsonb, updated_at = now() where bucket = 'cases' and id = $1`,
+      [c.id, JSON.stringify(record)]
+    );
+    sendJson(res, 200, referralView({ c: record, entry: updatedEntry }));
+  } catch (e) {
+    console.error('referral submit failed', e.message);
+    sendJson(res, 502, { error: 'Could not save. Please try again.' });
+  }
+}
+
 // Every /api/pg/* route needs a staff session. Anything else is refused before it reaches SQL.
 function requireStaff(req, res, handler) {
   if (!currentSession(req)) return sendJson(res, 401, { error: 'Sign in required' });
@@ -351,6 +464,8 @@ function createServer({ entry }) {
     if (req.method === 'POST' && url === '/api/pg/read') return requireStaff(req, res, handlePgRead);
     if (req.method === 'POST' && url === '/api/pg/write') return requireStaff(req, res, handlePgWrite);
     if (req.method === 'POST' && url === '/api/pg/delete') return requireStaff(req, res, handlePgDelete);
+    if (req.method === 'POST' && url === '/api/referral/get') return handleReferralGet(req, res);
+    if (req.method === 'POST' && url === '/api/referral/submit') return handleReferralSubmit(req, res);
     if (req.method === 'GET' && url === '/api/version') return sendJson(res, 200, { version: appVersion() });
     serveStatic(entry, req, res);
   });
