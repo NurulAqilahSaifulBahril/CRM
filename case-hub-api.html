@@ -411,6 +411,7 @@ function emptyCase() {
  mounting: { applicable: true, date: "", siteSupervisor: "", installer: "", wiringTeam: "" },
  electrical: { applicable: true, date: "", siteSupervisor: "", installer: "", wiringTeam: "" },
  otherItems: [],
+ offReminders: [],
  // Unfinished site work (continue panel, wiring...) tracked with every return visit.
  pendingJobs: [],
  note: "",
@@ -572,9 +573,9 @@ function seqFromId(id, mod) {
 
 const td = (v) => `<td style="border:1px solid #ccc;padding:7px 9px;font-size:12.5px;">${v}</td>`;
 const trHtml = (cells, rowStyle) => `<tr${rowStyle ? ` style="${rowStyle}"` : ""}>${cells.map(td).join("")}</tr>`;
-// Wide reports print on A4 landscape, edge to edge, so the right-hand columns are never cut off.
+// Wide reports print on A4 portrait with small type, edge to edge, so the right-hand columns are never cut off.
 function landscapeStyle() {
- return `<style>@page { size: A4 landscape; margin: 8mm; } @media print { .eternalgy-print-area { padding: 0 !important; } .eternalgy-wide table { font-size: 10px; table-layout: auto; width: 100% !important; } .eternalgy-wide th, .eternalgy-wide td { padding: 4px 5px !important; font-size: 10px !important; word-break: break-word; } .eternalgy-wide tr { page-break-inside: avoid; } }</style>`;
+ return `<style>@page { size: A4 portrait; margin: 7mm; } @media print { .eternalgy-print-area { padding: 0 !important; } .eternalgy-wide table { font-size: 8.5px; table-layout: auto; width: 100% !important; } .eternalgy-wide th, .eternalgy-wide td { padding: 3px 3px !important; font-size: 8.5px !important; word-break: break-word; } .eternalgy-wide tr { page-break-inside: avoid; } }</style>`;
 }
 function styledTable(headers, bodyRowsHtml) {
  const th = headers.map(h => `<th style="border:1px solid #ccc;padding:7px 9px;font-size:12.5px;text-align:left;background:#f4f1ea;">${h}</th>`).join("");
@@ -1111,7 +1112,7 @@ function installPeriodSummary(c, startDate, endDate) {
  });
  (c.install.otherItems || []).forEach(o => {
  if (!o.applicable) return;
- const label = o.name || "Other Item";
+ const label = `${o.name || "Other Item"}${Number(o.qty) > 1 ? ` x${o.qty}` : ""}`;
  if (inRange(o.date, startDate, endDate)) done.push({ label, date: o.date });
  else if (beforeStart(o.date)) earlier.push({ label, date: o.date });
  else if (!o.date) pending.push(label);
@@ -1753,24 +1754,84 @@ function buildSixtyPaidCountdownReportDoc(cases) {
 
 function buildPaymentThresholdReportDoc(thresholdPct, startDate, endDate, cases) {
  const list = cases.filter(c => highestThresholdCrossedInRange(c, startDate, endDate) === thresholdPct);
- const rows = list.map(c => {
+ // One block per Agent (same agent never repeats, whatever the date order), A-Z.
+ // The package price is split: EPP interest earns no commission, so it is shown apart from the
+ // package money; any Discount is shown too (already taken off the package).
+ const eppOf = (c) => (c.pkg.eppEntries || []).reduce((t, e) => t + (Number(e.interest) || 0), 0);
+ const discOf = (c) => (c.pkg.discountEntries || []).reduce((t, e) => t + (Number(e.amount) || 0), 0);
+ const agentKey = (c) => (agentDisplay(c) === "-" ? "NO AGENT" : agentDisplay(c)).toUpperCase();
+ const agents = [...new Set(list.map(agentKey))].sort();
+ const COLS = 10;
+ const G = { pkg: 0, disc: 0, nett: 0, epp: 0, tot: 0 };
+ const cell = (v, extra = "") => `<td style="border:1px solid #ccc;padding:5px 9px;font-weight:bold;background:#F7F9FC;${extra}">${v}</td>`;
+ const body = agents.map(ag => {
+ const items = list.filter(c => agentKey(c) === ag)
+ .sort((a, b) => (paymentCrossDateForThreshold(a, thresholdPct) || "").localeCompare(paymentCrossDateForThreshold(b, thresholdPct) || ""));
+ const S = { pkg: 0, disc: 0, nett: 0, epp: 0, tot: 0 };
+ const rows = items.map(c => {
  const instDate = lastInstallDate(c);
+ const tot = Number(c.pkg.sellingPrice) || 0;   // what the customer pays
+ const epp = eppOf(c);
+ const disc = discOf(c);
+ const nett = tot - epp;                         // Package - Discount = NETT pricing (commission is on this)
+ const pkgAmt = nett + disc;                     // Package price before discount
+ S.pkg += pkgAmt; S.disc += disc; S.nett += nett; S.epp += epp; S.tot += tot;
  return trHtml([
  c.customerName || "-",
- agentDisplay(c),
  c.pkg.propertyType,
  fmtDate(paymentCrossDateForThreshold(c, thresholdPct)),
  `${paymentPercent(c)}%`,
- fmtMoney(c.pkg.sellingPrice),
+ fmtMoney(pkgAmt),
+ disc > 0 ? `- ${fmtMoney(disc)}` : "-",
+ `<b>${fmtMoney(nett)}</b>`,
+ epp > 0 ? `+ ${fmtMoney(epp)}` : "-",
+ fmtMoney(tot),
  installComplete(c) ? (instDate ? fmtDate(instDate) : "-") : "Not Installed",
  ]);
  }).join("");
+ Object.keys(G).forEach(k => { G[k] += S[k]; });
+ const head = `<tr><td colspan="${COLS}" style="border:1px solid #ccc;padding:7px 9px;background:#E8EEF5;font-weight:bold;font-size:12.5px;">${ag} &nbsp;—&nbsp; ${items.length} case${items.length > 1 ? "s" : ""}</td></tr>`;
+ const sub = `<tr><td colspan="4" style="border:1px solid #ccc;padding:5px 9px;text-align:right;font-weight:bold;font-size:12px;background:#F7F9FC;">Subtotal ${ag}</td>${cell(fmtMoney(S.pkg))}${cell(fmtMoney(S.disc))}${cell(fmtMoney(S.nett))}${cell(fmtMoney(S.epp))}${cell(fmtMoney(S.tot))}<td style="border:1px solid #ccc;background:#F7F9FC;"></td></tr>`;
+ return head + rows + sub;
+ }).join("");
  const label = thresholdPct >= 100 ? "Full Payment" : `${thresholdPct}%+ Paid`;
- const html = `${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">${label} &nbsp;—&nbsp; ${dateRangeLabel(startDate, endDate)}</h1>
- <div style="font-size:11px;color:#666;margin-bottom:8px;">*If a single payment crosses multiple thresholds at once, the case is only counted under the highest threshold reached in this range.</div>
- ${styledTable(["Customer", "Agent", "Property", "Date", "Payment %", "Price", "Install Date"], rows || trHtml(["No cases in this range","","","","","",""]))}
- <div style="margin-top:14px;font-size:13px;">Count: ${list.length}</div>`;
+ const html = `${landscapeStyle()}<div class="eternalgy-wide">${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">${label} &nbsp;—&nbsp; ${dateRangeLabel(startDate, endDate)}</h1>
+ <div style="font-size:11px;color:#666;margin-bottom:4px;">*If a single payment crosses multiple thresholds at once, the case is only counted under the highest threshold reached in this range.</div>
+ <div style="font-size:11px;color:#666;margin-bottom:8px;">*Grouped by Agent. Package Price - Discount = <b>Nett Pricing</b> (commission is calculated on this). Nett Pricing + EPP Interest = Selling Price (what the customer pays). EPP interest earns no commission.</div>
+ ${styledTable(["Customer", "Property", "Date", "Payment %", "Package Price", "Discount", "Nett Pricing (commission)", "EPP Interest", "Selling Price", "Install Date"], body || trHtml(["No cases in this range","","","","","","","","",""]))}
+ <div style="margin-top:14px;font-size:13px;">Cases: ${list.length} &nbsp;|&nbsp; Package: <b>${fmtMoney(G.pkg)}</b> &nbsp;|&nbsp; Discount: <b>${fmtMoney(G.disc)}</b> &nbsp;|&nbsp; Nett: <b>${fmtMoney(G.nett)}</b> &nbsp;|&nbsp; EPP: <b>${fmtMoney(G.epp)}</b> &nbsp;|&nbsp; Selling: <b>${fmtMoney(G.tot)}</b></div></div>`;
  return { title: `${label} ${startDate}~${endDate}`, html };
+}
+
+// Referral report: every case that has a referrer, one row per referrer entry, with the bank details
+// Finance needs to pay the referral. Cases are picked by their sales month (same rule as Deposit Report)
+// or by the date the referrer registered.
+function buildReferralReportDoc(startDate, endDate, cases) {
+ const rows = [];
+ cases.forEach(c => {
+ const r = c.referral;
+ if (!r || !r.hasReferral || !(r.entries || []).length) return;
+ if (c.cancellation && c.cancellation.isCancelled) return;
+ (r.entries || []).forEach((e, idx) => {
+ if (!(inRange(salesDateOf(c), startDate, endDate) || inRange(e.date, startDate, endDate))) return;
+ rows.push({ c, e, idx });
+ });
+ });
+ rows.sort((a, b) => agentDisplay(a.c).localeCompare(agentDisplay(b.c)) || (a.c.customerName || "").localeCompare(b.c.customerName || ""));
+ const body = rows.map(({ c, e, idx }) => {
+ const bankOk = e.bankName && e.bankAccountNo;
+ return trHtml([
+ c.customerName || "-", agentDisplay(c), salesDateOf(c) ? fmtDate(salesDateOf(c)) : "No payment yet", fmtMoney(c.pkg.sellingPrice),
+ `#${idx + 1}`, e.name || "-", e.ic || "-", e.tin || "-", e.email || "-",
+ e.bankName || "-", e.bankAccountNo || "-", e.bankAccountHolder || "-",
+ bankOk ? `Submitted${e.locked ? " (locked)" : ""}` : "Bank details not yet",
+ ], bankOk ? "" : "background:#FFF6E8;color:#8A6416;");
+ }).join("");
+ const html = `${landscapeStyle()}<div class="eternalgy-wide">${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">Referral Report &nbsp;—&nbsp; ${dateRangeLabel(startDate, endDate)}</h1>
+ <div style="font-size:11px;color:#666;margin-bottom:6px;">*One row per referrer. Orange = the referrer has not submitted bank details yet.</div>
+ ${styledTable(["Customer", "Agent", "Sales Date", "Package Price", "Ref #", "Referrer Name", "IC", "TIN", "Email", "Bank", "Account No.", "Account Holder", "Bank Details"], body || trHtml(["No referrals in this range","","","","","","","","","","","",""]))}
+ <div style="margin-top:14px;font-size:13px;">Referrers: ${rows.length} &nbsp;|&nbsp; Cases: ${new Set(rows.map(x => x.c.id)).size}</div></div>`;
+ return { title: `Referral Report ${startDate}~${endDate}`, html };
 }
 
 // A purchasing matrix laid out like the spreadsheet the warehouse already works from: models
@@ -2316,6 +2377,7 @@ function normalizeCase(c) {
  mounting: { ...base.install.mounting, ...(c.install && c.install.mounting) },
  electrical: { ...base.install.electrical, ...(c.install && c.install.electrical) },
  otherItems: (c.install && Array.isArray(c.install.otherItems)) ? c.install.otherItems : base.install.otherItems,
+ offReminders: (c.install && Array.isArray(c.install.offReminders)) ? c.install.offReminders : [],
  pendingJobs: (c.install && Array.isArray(c.install.pendingJobs)) ? c.install.pendingJobs : [],
  },
  tnb: { ...base.tnb, ...(c.tnb || {}), reminders: (c.tnb && Array.isArray(c.tnb.reminders)) ? c.tnb.reminders : [] },
@@ -2765,6 +2827,34 @@ function buildInverterOffReminderText(c, number) {
  `Collected Payment : ${fmtRM(i.paid)}`,
  `Balance : ${fmtRM(i.balance)}`,
  `ATAP Welcome Letter dated : ${fmtDate(i.welcome)}`,
+ `Day ${INVERTER_OFF_POLICY_DAYS}th is ${fmtDate(i.dueDate)} (today ${fmtDate(i.today)} = day ${i.day}th)`,
+ ].join("\n");
+}
+// Installation department version of the same policy: the 14 days run from the FIRST of the Panel /
+// Inverter install dates (they can differ — the earlier one starts the clock).
+function installFirstDate(c) {
+ return [c.install.panel.date, c.install.inverter.date].filter(Boolean).sort()[0] || "";
+}
+function installOffInfo(c) {
+ const price = computeSellingPrice(c.pkg);
+ const paid = paymentTotal(c);
+ const first = installFirstDate(c);
+ const today = todayISO();
+ const day = first ? Math.floor((Date.parse(today) - Date.parse(first)) / 86400000) : null;
+ return { price, paid, balance: Math.max(0, price - paid), first, day, dueDate: first ? addDaysISO(first, INVERTER_OFF_POLICY_DAYS) : "", today };
+}
+function buildInstallOffReminderText(c, number) {
+ const i = installOffInfo(c);
+ return [
+ `*Reminder #${number} Company Policy - OFF INVERTER*`, "",
+ `Inverter to turn off if no full payment within ${INVERTER_OFF_POLICY_DAYS} days after installation date.`, "",
+ `Agent : ${c.agentName || "-"}`,
+ `Customer Name : ${c.customerName || "-"}`,
+ `Package Amount : ${fmtRM(i.price)}`,
+ `Collected Payment : ${fmtRM(i.paid)}`,
+ `Balance : ${fmtRM(i.balance)}`,
+ `Installation date: ${fmtDate(i.first)}`,
+ ...(c.tnb.welcomeDate ? [`ATAP Welcome Letter dated : ${fmtDate(c.tnb.welcomeDate)}`] : []),
  `Day ${INVERTER_OFF_POLICY_DAYS}th is ${fmtDate(i.dueDate)} (today ${fmtDate(i.today)} = day ${i.day}th)`,
  ].join("\n");
 }
@@ -3486,7 +3576,7 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  items: prev.delivery.items.filter(it => it.id !== id) } }));
 
  const addInstallOther = () => setC(prev => ({ ...prev, install: { ...prev.install,
- otherItems: [...prev.install.otherItems, { id: uid(), name: "", applicable: true, date: "" }] } }));
+ otherItems: [...prev.install.otherItems, { id: uid(), name: "", qty: "1", applicable: true, date: "" }] } }));
  const updateInstallOther = (id, field, value) => setC(prev => ({ ...prev, install: { ...prev.install,
  otherItems: prev.install.otherItems.map(it => it.id === id ? { ...it, [field]: value } : it) } }));
  const removeInstallOther = (id) => setC(prev => ({ ...prev, install: { ...prev.install,
@@ -3511,7 +3601,7 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  });
  entries.forEach(e => {
  if (!next.some(it => it.sourceId === e.id)) {
- next = [...next, { id: uid(), sourceId: e.id, name: e.name, applicable: true, date: "" }];
+ next = [...next, { id: uid(), sourceId: e.id, name: e.name, qty: e.qty || "1", applicable: true, date: "" }];
  changed = true;
  }
  });
@@ -4455,6 +4545,9 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  {installComponentsForPackageType(c.pkg.packageType).map(([k, label], idx) => {
  const on = c.install[k].applicable;
  const hasModel = k === "battery" || k === "ev" || k === "capBank";
+ // EV Charger / Cap Bank rows are retired from Solar jobs (use Other Items); an old case that already
+ // ticked one keeps seeing it so no recorded date disappears.
+ if (!on && !c.install[k].date && (k === "capBank" || (k === "ev" && c.pkg.packageType !== "EV Charger Package"))) return null;
  return (
  <div key={k} style={{ display: "grid", gridTemplateColumns: "22px 105px 118px 150px 60px 1fr 1fr 1fr", gap: 6,
  alignItems: "center", background: on ? "#FBFAF6" : (idx % 2 ? "#FCFCFA" : "transparent"),
@@ -4486,12 +4579,13 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  <div style={{ fontSize: 10, fontWeight: 700, color: "#9AA2AD", letterSpacing: 0.3, marginTop: 6, paddingLeft: 2 }}>OTHER ITEMS</div>
  )}
  {c.install.otherItems.map(it => (
- <div key={it.id} style={{ display: "grid", gridTemplateColumns: "22px 105px 118px 1fr 28px", gap: 6,
+ <div key={it.id} style={{ display: "grid", gridTemplateColumns: "22px 105px 118px 150px 60px 28px", gap: 6,
  alignItems: "center", background: it.applicable ? "#FBFAF6" : "transparent", borderRadius: 6, padding: "3px 2px", opacity: it.applicable ? 1 : 0.55 }}>
  <input type="checkbox" checked={it.applicable} onChange={e => updateInstallOther(it.id, "applicable", e.target.checked)} />
  <span style={{ fontSize: 11, color: "#9AA2AD" }}>Other</span>
  <DateInputDMY disabled={!it.applicable} value={it.date} onChange={e => updateInstallOther(it.id, "date", e.target.value)} style={{ padding: "5px 6px", fontSize: 11.5 }} />
  <TextInput value={it.name} onChange={e => updateInstallOther(it.id, "name", e.target.value)} placeholder="Item name" style={{ padding: "5px 6px", fontSize: 11.5 }} />
+ <NumberInput value={it.qty === undefined ? "1" : it.qty} onChange={e => updateInstallOther(it.id, "qty", e.target.value)} placeholder="1" style={{ padding: "5px 6px", fontSize: 11.5 }} />
  <button onClick={() => removeInstallOther(it.id)} style={{ border: "none", background: "none", cursor: "pointer", color: "#C24141", padding: 0 }}>
  <Trash2 size={14} />
  </button>
@@ -4536,6 +4630,45 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  })}
  <button onClick={addPendingJob} style={{ ...btnGhost, alignSelf: "flex-start" }}><Plus size={13}/> Add Pending Job</button>
  </div>
+ {installFirstDate(c) && (() => {
+ const inf = installOffInfo(c);
+ const reminders = c.install.offReminders || [];
+ const agentPhone = agentPhoneFor(c, agentDirectory);
+ if (inf.balance <= 0) {
+ return <div style={{ fontSize: 11.5, color: "#3C8C63", fontWeight: 600 }}>Fully paid - no Inverter-off reminder needed.</div>;
+ }
+ const overdue = inf.day >= INVERTER_OFF_POLICY_DAYS;
+ const sendReminder = () => {
+ const n = reminders.length + 1;
+ openWhatsApp(agentPhone, buildInstallOffReminderText(c, n));
+ set("install.offReminders", [...reminders, { id: uid(), date: todayISO(), time: new Date().toTimeString().slice(0, 5), by: actorName || "", day: inf.day, balance: inf.balance }]);
+ };
+ return (
+ <div style={{ borderTop: "1px solid #F0ECE1", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+ <div style={{ fontSize: 11, fontWeight: 700, color: "#9AA2AD", letterSpacing: 0.5 }}>INVERTER-OFF PAYMENT REMINDER (AGENT)</div>
+ <div style={{ background: overdue ? "#FBEAEA" : "#FFF6E8", border: `1px solid ${overdue ? "#E3A9A9" : "#F0D9B5"}`, borderRadius: 10, padding: "10px 14px", fontSize: 12.5, lineHeight: 1.6 }}>
+ First install date {fmtDate(inf.first)} (Panel / Inverter, earliest) - Day {INVERTER_OFF_POLICY_DAYS} is <b>{fmtDate(inf.dueDate)}</b> - today is <b>day {inf.day}</b>{overdue ? " (past deadline)" : ""}<br/>
+ Package {fmtRM(inf.price)} - Collected {fmtRM(inf.paid)} - <b>Balance {fmtRM(inf.balance)}</b>
+ </div>
+ <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+ <button onClick={sendReminder} disabled={!agentPhone}
+ style={{ ...btnPrimary, opacity: agentPhone ? 1 : 0.45, cursor: agentPhone ? "pointer" : "not-allowed" }}>
+ Send Reminder #{reminders.length + 1} → Agent
+ </button>
+ <span style={{ fontSize: 12, color: "#6B7686" }}>Sent so far: <b>{reminders.length}</b></span>
+ </div>
+ {!agentPhone && <div style={{ fontSize: 10.5, color: "#B5AE9E" }}>This case's Agent has no phone number on file.</div>}
+ {reminders.length > 0 && (
+ <div style={{ fontSize: 11.5, color: "#6B7686", display: "flex", flexDirection: "column", gap: 2 }}>
+ {reminders.map((r, i) => (
+ <div key={r.id}>#{i + 1} - {fmtDate(r.date)} {r.time || ""} - day {r.day} - balance {fmtRM(r.balance)}{r.by ? ` - by ${r.by}` : ""}</div>
+ ))}
+ <div style={{ color: "#B5AE9E" }}>Press Save so this record is kept.</div>
+ </div>
+ )}
+ </div>
+ );
+ })()}
  <AdminNote value={c.install.note} onChange={e => set("install.note", e.target.value)} />
  </>
  )}
@@ -5211,7 +5344,7 @@ function CaseDetailReadOnly({ c, isAgentView, logDoc, actorName }) {
  {c.install.otherItems.filter(it => it.applicable).map(it => (
  <div key={it.id} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5 }}>
  {it.date ? <CheckCircle2 size={15} color="#3C8C63" /> : <Circle size={15} color="#C9C2AE" />}
- <span style={{ width: 150 }}>{it.name || "Other Items"}</span>
+ <span style={{ width: 150 }}>{it.name || "Other Items"}{Number(it.qty) > 1 ? ` x${it.qty}` : ""}</span>
  <span style={{ fontFamily: "'IBM Plex Mono', monospace", color: it.date ? "#1B2430" : "#B5AE9E" }}>
  {it.date ? fmtDateFull(it.date) : "Pending"}
  </span>
@@ -5497,6 +5630,7 @@ function Dashboard({ cases, itemDirectory, docLogs, agentDirectory, deliveryOrde
  <ReportBtn onClick={() => printReport(buildAgentFullListReportDoc(reportCases))}>Agent Full Case List</ReportBtn>
  <ReportBtn onClick={() => printReport(buildDepositReportDoc(rangeStart, rangeEnd, reportCases))}>Deposit Report</ReportBtn>
  <ReportBtn onClick={() => printReport(buildPaymentThresholdReportDoc(100, rangeStart, rangeEnd, reportCases))}> Full Payment</ReportBtn>
+ <ReportBtn onClick={() => printReport(buildReferralReportDoc(rangeStart, rangeEnd, reportCases))}>Referral Report</ReportBtn>
  <ReportBtn onClick={() => printReport(buildPendingLoReportDoc(reportCases))}>Pending Letter of Offer</ReportBtn>
  </ReportGroup>
  <ReportGroup label="SEDA" color={DEPT.seda.color}>
@@ -6140,6 +6274,7 @@ function CRMApp({ initialOperator, onSignOut }) {
  const qNoPrefix = q.replace(/^case-?/, "");
  const matchSearch = !q
  || (c.customerName || "").toLowerCase().includes(q)
+ || (c.billingName || "").toLowerCase().includes(q)
  || (c.agentName || "").toLowerCase().includes(q)
  || (c.customerPhone || "").toLowerCase().includes(q)
  || (c.customerEmail || "").toLowerCase().includes(q)
@@ -6760,7 +6895,7 @@ function ShipmentBatchArea({ batches, saveBatch, deleteBatch, cases }) {
  ? cases.filter(c =>
  !openBatch.caseIds.includes(c.id) &&
  !(c.cancellation && c.cancellation.isCancelled) &&
- (c.customerName || "").toLowerCase().includes(customerQuery.trim().toLowerCase())
+ ((c.customerName || "").toLowerCase().includes(customerQuery.trim().toLowerCase()) || (c.billingName || "").toLowerCase().includes(customerQuery.trim().toLowerCase()))
  ).slice(0, 8)
  : [];
 
@@ -6942,7 +7077,7 @@ function DeliveryOrderArea({ deliveryOrders, saveDO, deleteDO, patchCaseInstallS
  if (openDO) {
  const caseObj = cases.find(c => c.id === openDO.caseId) || null;
  const candidates = (!openDO.caseId && customerQuery.trim())
- ? cases.filter(c => (c.customerName || "").toLowerCase().includes(customerQuery.trim().toLowerCase())).slice(0, 8)
+ ? cases.filter(c => (c.customerName || "").toLowerCase().includes(customerQuery.trim().toLowerCase()) || (c.billingName || "").toLowerCase().includes(customerQuery.trim().toLowerCase())).slice(0, 8)
  : [];
 
  const pickCustomer = (c) => {
