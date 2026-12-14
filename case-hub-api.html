@@ -1914,7 +1914,7 @@ function buildShipmentBatchReportDoc(startDate, endDate, batches, cases) {
  return { title: `Shipment Batch Report ${startDate}~${endDate}`, html };
 }
 
-function buildSedaSubmittedGoodsReportDoc(startDate, endDate, cases) {
+function buildSedaSubmittedGoodsReportDoc(startDate, endDate, cases, itemDirectory) {
  const today = todayISO();
  const daysBetween = (a, b) => Math.floor((Date.parse(b) - Date.parse(a)) / 86400000);
  const rowsAll = [];
@@ -1970,6 +1970,31 @@ function buildSedaSubmittedGoodsReportDoc(startDate, endDate, cases) {
  return trHtml([label, k, `<b>${t.qty}</b>`, t.cat.res || 0, t.cat.oth || 0, t.cases]);
  }).join("");
  const sumBody = sumRows("panel", "Panel") + sumRows("inverter", "Inverter") + sumRows("battery", "Battery");
+ // ON HAND vs TO PREPARE: stock counted in the Item Directory (On Hand Qty) is deducted from what the
+ // SEDA-submitted cases still need, so the last column is what has to be bought.
+ const dir = itemDirectory || [];
+ const norm = (v) => String(v || "").trim().toLowerCase();
+ const onHandFor = (kind, key) => {
+ const cat = { panel: "Panel", inverter: "Inverter", battery: "Battery" }[kind];
+ const hits = dir.filter(it => it.category === cat && (kind === "panel"
+ ? (it.watt && `${Number(it.watt)}W` === key) || norm(it.name) === norm(key)
+ : norm(it.name) === norm(key)));
+ const counted = hits.map(latestOnHand).filter(Boolean);
+ if (!counted.length) return null;
+ return { qty: counted.reduce((t, x) => t + x.qty, 0), date: counted.map(x => x.date).filter(Boolean).sort().pop() || "" };
+ };
+ let buyLines = 0;
+ const buyBody = [["panel", "Panel"], ["inverter", "Inverter"], ["battery", "Battery"]].map(([kind, label]) =>
+ Object.keys(totals[kind]).sort().map(k => {
+ const need = totals[kind][k].qty; const oh = onHandFor(kind, k);
+ const buy = oh ? Math.max(0, need - oh.qty) : need;
+ if (buy > 0) buyLines++;
+ return trHtml([label, k, need, oh ? `${oh.qty}${oh.date ? ` <span style="color:#666;font-size:10px;">(${fmtDate(oh.date)})</span>` : ""}` : `<span style="color:#999;">not entered</span>`,
+ buy > 0 ? `<b style="color:#C2410C;">${buy}</b>` : `<span style="color:#3C8C63;">enough</span>`, oh && oh.qty > need ? `+${oh.qty - need}` : "-"]);
+ }).join("")).join("");
+ const buyHtml = `<div style="font-weight:bold;font-size:14px;margin-top:22px;color:#0B2A4A;">TO BUY — goods to prepare minus ON HAND</div>
+ <div style="font-size:11px;color:#666;">*On Hand comes from the Item Directory (the latest monthly count). "not entered" = no count recorded yet, so the full quantity is shown as to-buy.</div>
+ ${styledTable(["Item", "Model / Size", "To Prepare", "On Hand", "Need to Buy", "Extra in Store"], buyBody || trHtml(["-","","","","",""]))}`;
  const byMonth = {};
  rowsAll.forEach(x => { const m = x.submit.slice(0, 7); byMonth[m] = (byMonth[m] || 0) + 1; });
  const monthBody = Object.keys(byMonth).sort().map(m => trHtml([monthLabel(m), byMonth[m]])).join("");
@@ -1978,6 +2003,7 @@ function buildSedaSubmittedGoodsReportDoc(startDate, endDate, cases) {
  ${secHtml}
  <div style="font-weight:bold;font-size:14px;margin-top:22px;color:#0B2A4A;">SUMMARY — goods still to prepare</div>
  ${styledTable(["Item", "Model / Size", "Total Qty", "Residential Qty", "Other Property Qty", "Cases"], sumBody || trHtml(["-","","","","",""]))}
+ ${buyHtml}
  <div style="font-weight:bold;font-size:13px;margin-top:14px;color:#0B2A4A;">Cases by SEDA submission month</div>
  ${styledTable(["Month", "Cases"], monthBody || trHtml(["-",""]))}
  <div style="margin-top:12px;font-size:13px;">Cases waiting: <b>${rowsAll.length}</b> &nbsp;|&nbsp; Residential: ${sections[0].list.length} &nbsp;|&nbsp; Other Property: ${sections[1].list.length}</div></div>`;
@@ -2679,12 +2705,33 @@ function sortItemsByCapacity(list) {
  });
 }
 
-function emptyItem() { return { id: uid(), category: ITEM_CATEGORIES[0], name: "", watt: "", description: "", note: "", stockIns: [] }; }
-function normalizeItem(it) { return { ...emptyItem(), ...it, stockIns: (it && Array.isArray(it.stockIns)) ? it.stockIns : [] }; }
+function emptyOnHandRecs() { return Array.from({ length: 12 }, () => ({ id: uid(), date: "", qty: "" })); }
+
+function latestOnHand(item) {
+ const rows = (item.onHandRecs || []).filter(r => r.qty !== "" && r.qty !== undefined && r.qty !== null);
+ if (!rows.length) return null;
+ const r = rows.slice().sort((a, b) => (a.date || "").localeCompare(b.date || "")).pop();
+ return { qty: Number(r.qty) || 0, date: r.date || "" };
+}
 
 // Stock tracking: shipped quantity is derived from Package Details / Install Status model
 // selections (guaranteed to match the Item Directory's model name exactly, since both are
 // picked via ItemPicker) — never from the freeform Delivery Order hardware checklist.
+
+function emptyItem() { return { id: uid(), category: ITEM_CATEGORIES[0], name: "", watt: "", description: "", note: "", stockIns: [], onHandRecs: emptyOnHandRecs() }; }
+// ON HAND = physical count in the store, counted about once a month: 12 rows of (date, qty).
+// The report uses the row with the LATEST date that has a quantity.
+
+function normalizeItem(it) {
+ const base = { ...emptyItem(), ...it, stockIns: (it && Array.isArray(it.stockIns)) ? it.stockIns : [] };
+ let recs = Array.isArray(it && it.onHandRecs) ? it.onHandRecs.map(r => ({ id: r.id || uid(), date: r.date || "", qty: r.qty === undefined ? "" : r.qty })) : [];
+ // an earlier single On Hand + date becomes the first row
+ if (!recs.length && it && it.onHand !== undefined && it.onHand !== "") recs = [{ id: uid(), date: it.onHandDate || "", qty: it.onHand }];
+ while (recs.length < 12) recs.push({ id: uid(), date: "", qty: "" });
+ base.onHandRecs = recs;
+ return base;
+}
+
 function shippedKey(category, model) { return `${category}::${(model || "").trim().toLowerCase()}`; }
 function computeShippedByModel(cases) {
  const map = {};
@@ -5881,7 +5928,7 @@ function Dashboard({ cases, itemDirectory, docLogs, agentDirectory, deliveryOrde
  tracking installation progress, and the two get read by different people. */}
  <ReportGroup label="Warehouse / Purchasing" color="#7A5C2E">
  <ReportBtn onClick={() => printReport(buildMaterialRequirementReportDoc(reportCases))}>Material Requirement (Purchasing)</ReportBtn>
- <ReportBtn onClick={() => printReport(buildSedaSubmittedGoodsReportDoc(rangeStart, rangeEnd, reportCases))}>SEDA Submitted - Goods to Prepare</ReportBtn>
+ <ReportBtn onClick={() => printReport(buildSedaSubmittedGoodsReportDoc(rangeStart, rangeEnd, reportCases, itemDirectory))}>SEDA Submitted - Goods to Prepare</ReportBtn>
  <ReportBtn onClick={() => printReport(buildInstalledMaterialReportDoc(rangeStart, rangeEnd, reportCases))}>Installed Material Report</ReportBtn>
  <ReportBtn onClick={() => printReport(buildShipmentBatchReportDoc(rangeStart, rangeEnd, shipmentBatches || [], reportCases))}>Shipment Batch Report</ReportBtn>
  <ReportBtn onClick={() => printReport(buildShipmentReportDoc(rangeStart, rangeEnd, reportCases, itemDirectory))}>Shipment Report</ReportBtn>
@@ -7001,6 +7048,19 @@ function ItemForm({ initial, onSave, onCancel, onDelete, shippedMap }) {
  </Field>
 
  <div style={{ borderTop: "1px solid #F0ECE1", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+ <div style={{ fontSize: 11, fontWeight: 700, color: "#9AA2AD", letterSpacing: 0.5 }}> ON HAND — monthly stock count (12 rows)</div>
+ <div style={{ fontSize: 11.5, color: "#9AA2AD" }}>Each month: type the count date and how many are in the store. The SEDA "Goods to Prepare" report uses the row with the latest date.</div>
+ {(() => { const lat = latestOnHand(it); return lat ? <div style={{ fontSize: 12, color: "#3C8C63", fontWeight: 600 }}>Used by the report now: {lat.qty}{lat.date ? ` (counted ${fmtDate(lat.date)})` : ""}</div> : null; })()}
+ {(it.onHandRecs || []).map((r, i) => (
+ <div key={r.id} style={{ display: "grid", gridTemplateColumns: "26px 165px 110px", gap: 8, alignItems: "center" }}>
+ <span style={{ fontSize: 11.5, color: "#9AA2AD" }}>{i + 1}</span>
+ <DateInputDMY value={r.date} onChange={e => setIt(prev => ({ ...prev, onHandRecs: prev.onHandRecs.map(x => x.id === r.id ? { ...x, date: e.target.value } : x) }))} />
+ <NumberInput min="0" value={r.qty} placeholder="On hand" onChange={e => setIt(prev => ({ ...prev, onHandRecs: prev.onHandRecs.map(x => x.id === r.id ? { ...x, qty: e.target.value } : x) }))} />
+ </div>
+ ))}
+ </div>
+
+ <div style={{ borderTop: "1px solid #F0ECE1", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
  <div style={{ fontSize: 11, fontWeight: 700, color: "#9AA2AD", letterSpacing: 0.5 }}> Stock In Records</div>
  {stock && (
@@ -7082,6 +7142,7 @@ function ItemDirectoryArea({ itemDirectory, saveItem, deleteItem, cases }) {
  <th style={thStyle}> / </th>
  <th style={{ ...thStyle, width: "35%" }}>Description</th>
  <th style={thStyle}> Stock</th>
+ <th style={thStyle}>On Hand</th>
  </tr>
  </thead>
  <tbody>
@@ -7097,6 +7158,9 @@ function ItemDirectoryArea({ itemDirectory, saveItem, deleteItem, cases }) {
  <td style={{ ...tdStyle, fontSize: 12, color: "#6B7686" }}>{it.description || "-"}</td>
  <td style={{ ...tdStyle, fontFamily: "'IBM Plex Mono', monospace", fontWeight: 700, color: stock.remaining < 0 ? "#C24141" : "#1B2430" }}>
  {stock.stockIn > 0 || stock.shipped > 0 ? stock.remaining : "-"}
+ </td>
+ <td style={{ ...tdStyle, fontFamily: "'IBM Plex Mono', monospace", fontWeight: 700 }}>
+ {(() => { const oh = latestOnHand(it); return oh ? <>{oh.qty}{oh.date ? <div style={{ fontSize: 10, fontWeight: 400, color: "#9AA2AD" }}>{fmtDate(oh.date)}</div> : null}</> : "-"; })()}
  </td>
  </tr>
  );})}
