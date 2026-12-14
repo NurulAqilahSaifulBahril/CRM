@@ -1029,6 +1029,9 @@ function districtAreaText(c) {
 function buildDepositReportDoc(startDate, endDate, cases) {
  const list = cases.filter(c => {
  if (!inRange(salesDateOf(c), startDate, endDate)) return false;
+ // A case belongs to the Deposit Report of the month of its FIRST payment (or its Special Approval
+ // sales month), whatever percentage it has reached since. Reaching 60%+ never removes it from here —
+ // it is simply also listed in the 60%+ Paid countdown for Installation.
  return true;
  });
  const firstOf = (c) => c.payment.records.slice().sort((a, b) => (a.date || "").localeCompare(b.date || ""))[0];
@@ -1081,12 +1084,37 @@ function buildDepositReportDoc(startDate, endDate, cases) {
  if (notSet) breakdown.push(`NOT SET ${notSet}`);
  return trHtml([`<b>${monthLabel(mk)}</b>`, m.length, res, other.length, breakdown.join(", ") || "-"]);
  }).join("");
+ // TOTAL MATERIAL sold in this report (cancelled cases left out): Panel by size, Inverter by model,
+ // Battery by model and Other Items by name — one column per sales month plus a grand total.
+ const mat = {}; // key "Category|Model" -> { cat, model, byMonth:{}, total, cases:Set }
+ const addMat = (cat, model, qty, c) => {
+ if (!model || !qty) return;
+ const key = `${cat}|${model}`;
+ const m = mat[key] || (mat[key] = { cat, model, byMonth: {}, total: 0, cases: new Set() });
+ const mk = monthKey(salesDateOf(c));
+ m.byMonth[mk] = (m.byMonth[mk] || 0) + qty; m.total += qty; m.cases.add(c.id);
+ };
+ live.forEach(c => {
+ if (c.pkg.packageType === "Solar Package" && Number(c.pkg.panelCount) > 0) addMat("Panel", c.pkg.panelSizeW ? `${c.pkg.panelSizeW}W` : (c.pkg.panelModel || "Panel"), Number(c.pkg.panelCount), c);
+ if (c.pkg.inverterModel) addMat("Inverter", c.pkg.inverterModel, 1, c);
+ (c.pkg.inverterEntries || []).forEach(e => addMat("Inverter", e.model, Number(e.qty) || 1, c));
+ const bat = caseBattery(c);
+ if (bat.model) addMat("Battery", bat.model, bat.qty, c);
+ (c.pkg.otherEntries || []).forEach(e => addMat("Other Item", e.name, Number(e.qty) || 1, c));
+ });
+ const catOrder = ["Panel", "Inverter", "Battery", "Other Item"];
+ const matList = Object.values(mat).sort((a, b) => catOrder.indexOf(a.cat) - catOrder.indexOf(b.cat) || a.model.localeCompare(b.model));
+ const matRows = matList.map(m => trHtml([m.cat, m.model, ...months.map(mk => m.byMonth[mk] || "-"), `<b>${m.total}</b>`, m.cases.size])).join("");
+ const matHead = ["Item", "Model / Size", ...months.map(monthLabel), "Total Qty", "Cases"];
  const html = `${landscapeStyle()}<div class="eternalgy-wide">${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">Deposit Report &nbsp;—&nbsp; ${dateRangeLabel(startDate, endDate)}</h1>
  <div style="font-size:11px;color:#666;margin-bottom:6px;">*Grouped by Agent. A case with a Special Approval (sales month) date is counted in that date's month.</div>
  ${styledTable(["Customer", "Property", "Deposit Date", "Deposit Amount", "Solar Panel", "Inverter", "Other Items", "Price", "Status"], rows || trHtml(["No cases","","","","","","","",""]))}
  <div style="margin-top:14px;font-size:13px;">Total cases: ${list.length} &nbsp;|&nbsp; Total deposit: ${fmtMoney(total)}${cancelledCount ? ` &nbsp;|&nbsp; Cancelled: ${cancelledCount}` : ""}</div>
  <div style="font-weight:bold;font-size:13px;margin-top:16px;">Monthly Summary (cancelled cases not counted)</div>
- ${styledTable(["Month", "Total Cases", "Residential", "Other Property", "Other Property Breakdown"], summaryRows || trHtml(["-","","","",""]))}</div>`;
+ ${styledTable(["Month", "Total Cases", "Residential", "Other Property", "Other Property Breakdown"], summaryRows || trHtml(["-","","","",""]))}
+ <div style="font-weight:bold;font-size:13px;margin-top:16px;">TOTAL MATERIAL (cancelled cases not counted)</div>
+ <div style="font-size:11px;color:#666;margin-bottom:4px;">*Everything sold in the cases above: Panel by size, Inverter by model, Battery by model and Other Items, split by sales month.</div>
+ ${styledTable(matHead, matRows || trHtml(["-", ...matHead.slice(1).map(() => "")]))}</div>`;
  return { title: `Deposit Report ${startDate}~${endDate}`, html };
 }
 
@@ -1096,6 +1124,7 @@ function buildDepositReportDoc(startDate, endDate, cases) {
 //    "Inverter pending" even if the inverter went in during month 2)
 //  - dated before the range -> left out (it already appeared in an earlier report)
 // A case therefore shows up again in a later month with only the part done that month.
+
 function installPeriodSummary(c, startDate, endDate) {
  const done = [];    // { label, date }
  const earlier = []; // done before this period (kept so a later month still shows the history)
@@ -1838,6 +1867,128 @@ function buildReferralReportDoc(startDate, endDate, cases) {
 // across the top grouped by category, one customer per row, quantities in the cells, and a
 // column total at the bottom to order against. A component leaves the grid the moment its
 // install date is filled in, so what's left is exactly what still has to be bought.
+function buildShipmentBatchReportDoc(startDate, endDate, batches, cases) {
+ const caseById = {}; cases.forEach(c => { caseById[c.id] = c; });
+ const picked = (batches || []).filter(b => {
+ if (!(b.caseIds || []).some(id => caseById[id])) return false;
+ return inRange(b.createdAt, startDate, endDate) || Object.values(b.shipDates || {}).some(d => inRange(d, startDate, endDate));
+ }).sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || "") || (a.createdAtTs || "").localeCompare(b.createdAtTs || ""));
+ const grand = {}; // "label|model" -> { label, model, qty, shippedQty, pendingQty }
+ let shippedLines = 0, pendingLines = 0;
+ const blocks = picked.map(b => {
+ const bc = (b.caseIds || []).map(id => caseById[id]).filter(Boolean);
+ const { totals, order } = batchItemTotals(b, bc);
+ const pend = order.filter(tk => !b.shipDates[tk]).length;
+ shippedLines += order.length - pend; pendingLines += pend;
+ const custRows = bc.map(c => {
+ const its = batchCaseItems(b, c);
+ const cancelled = c.cancellation && c.cancellation.isCancelled;
+ return trHtml([c.customerName || "-", agentDisplay(c) || "-", c.pkg.propertyType || "-",
+ its.length ? its.map(it => { const d = b.shipDates[`${it.key}::${it.model}`]; return `${it.label === "Other" ? "" : it.label + " "}${it.model} x${it.qty}${it.qty < it.ordered ? ` <span style="color:#666;">(of ${it.ordered}, partial)</span>` : ""} &nbsp;—&nbsp; ${d ? `<b>Shipped ${fmtDate(d)}</b>` : `<span style="color:#C2410C;">Pending</span>`}`; }).join("<br/>") : "No Shippable Items",
+ cancelled ? "Cancelled" : "-"], cancelled ? "background:#FBEAEA;color:#8B3A3A;" : "");
+ }).join("");
+ const totRows = order.map(tk => {
+ const t = totals[tk]; const d = b.shipDates[tk];
+ const gk = `${t.label}|${t.model}`;
+ const g = grand[gk] || (grand[gk] = { label: t.label, model: t.model, qty: 0, shipped: 0, pending: 0, ships: [] });
+ g.qty += t.qty; if (d) { g.shipped += t.qty; g.ships.push({ d, q: t.qty }); } else g.pending += t.qty;
+ return trHtml([t.label, `<b>${t.model}</b>`, t.qty, d ? fmtDate(d) : "-",
+ d ? "Shipped" : `<span style="color:#C2410C;font-weight:bold;">Pending</span>`]);
+ }).join("");
+ const status = !order.length ? "No items" : pend === 0 ? "ALL SHIPPED" : pend === order.length ? "NOT SHIPPED YET" : `${pend} of ${order.length} lines pending`;
+ return `<div style="margin-top:16px;page-break-inside:avoid;">
+ <div style="background:#E8EEF5;border:1px solid #ccc;padding:7px 9px;font-size:13px;"><b>${b.label || "Unnamed Batch"}</b> &nbsp;|&nbsp; Created ${fmtDate(b.createdAt)} &nbsp;|&nbsp; ${bc.length} customer${bc.length === 1 ? "" : "s"} &nbsp;|&nbsp; <b>${status}</b>${b.note ? `<div style="font-size:11px;color:#666;margin-top:3px;">Note: ${b.note}</div>` : ""}</div>
+ ${styledTable(["Customer", "Agent", "Property", "Goods", "Remark"], custRows)}
+ <div style="font-weight:bold;font-size:12px;margin-top:8px;">Batch Totals</div>
+ ${styledTable(["Item", "Model", "Total Qty", "Ship Date", "Status"], totRows || trHtml(["-", "", "", "", ""]))}
+ </div>`;
+ }).join("");
+ const catOrder = ["Panel", "Inverter", "Battery", "EV Wallbox", "Cap Bank", "Other"];
+ const gRows = Object.values(grand).sort((a, b) => catOrder.indexOf(a.label) - catOrder.indexOf(b.label) || a.model.localeCompare(b.model))
+ .map(g => trHtml([g.label, `<b>${g.model}</b>`, g.qty, g.shipped || "-", g.ships.sort((x, y) => x.d.localeCompare(y.d)).map(x => `${fmtDate(x.d)} (${x.q})`).join("<br/>") || "-", g.pending ? `<span style="color:#C2410C;font-weight:bold;">${g.pending}</span>` : "-"])).join("");
+ const html = `${landscapeStyle()}<div class="eternalgy-wide">${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">Shipment Batch Report &nbsp;—&nbsp; ${dateRangeLabel(startDate, endDate)}</h1>
+ <div style="font-size:11px;color:#666;margin-bottom:6px;">*Batches created, or with goods shipped, in this date range. Pending = Ship Date not filled in yet.</div>
+ <div style="font-weight:bold;font-size:13px;margin-top:8px;">SUMMARY — ${picked.length} batch${picked.length === 1 ? "" : "es"} &nbsp;|&nbsp; ${shippedLines} line${shippedLines === 1 ? "" : "s"} shipped &nbsp;|&nbsp; ${pendingLines} line${pendingLines === 1 ? "" : "s"} pending</div>
+ ${styledTable(["Item", "Model", "Total Qty", "Shipped Qty", "Ship Date (qty)", "Pending Qty"], gRows || trHtml(["No batches in this range", "", "", "", "", ""]))}
+ ${blocks}</div>`;
+ return { title: `Shipment Batch Report ${startDate}~${endDate}`, html };
+}
+
+function buildSedaSubmittedGoodsReportDoc(startDate, endDate, cases) {
+ const today = todayISO();
+ const daysBetween = (a, b) => Math.floor((Date.parse(b) - Date.parse(a)) / 86400000);
+ const rowsAll = [];
+ cases.forEach(c => {
+ if ((c.cancellation && c.cancellation.isCancelled) || !c.seda.submitDate || !suppliesGoods(c)) return;
+ // Optional date range (week / month / 2 months...) on the SEDA submission date; empty range = everything.
+ if ((startDate || endDate) && !inRange(c.seda.submitDate, startDate || null, endDate || null)) return;
+ const panelQty = Number(c.pkg.panelCount) || 0;
+ const panelSize = c.pkg.panelSizeW ? `${c.pkg.panelSizeW}W` : (c.pkg.panelModel || "");
+ const invs = [];
+ if (c.pkg.inverterModel) invs.push({ model: c.pkg.inverterModel, qty: 1 });
+ (c.pkg.inverterEntries || []).forEach(e => { if (e.model) invs.push({ model: e.model, qty: Number(e.qty) || 1 }); });
+ const bat = caseBattery(c);
+ const need = {
+ panel: panelQty > 0 && !c.install.panel.date ? { size: panelSize || "Panel", qty: panelQty } : null,
+ inverter: invs.length && !c.install.inverter.date ? invs : null,
+ battery: bat.model && !c.install.battery.date ? bat : null,
+ };
+ if (!need.panel && !need.inverter && !need.battery) return; // all supplied/installed -> off the list
+ rowsAll.push({ c, need, submit: c.seda.submitDate, days: daysBetween(c.seda.submitDate, today),
+ done: { panel: !!c.install.panel.date, inverter: !!c.install.inverter.date, battery: !!c.install.battery.date } });
+ });
+ rowsAll.sort((a, b) => a.submit.localeCompare(b.submit) || (a.c.customerName || "").localeCompare(b.c.customerName || ""));
+
+ const sections = [
+ { title: "RESIDENTIAL (Rumah)", list: rowsAll.filter(x => x.c.pkg.propertyType === "Residential"), band: "#1F5F99" },
+ { title: "OTHER PROPERTY (Commercial / Factory / Shop / Petrol Station / Not Set)", list: rowsAll.filter(x => x.c.pkg.propertyType !== "Residential"), band: "#8A4B14" },
+ ];
+ const totals = { panel: {}, inverter: {}, battery: {} };
+ const addTot = (kind, key, qty, cat) => {
+ const t = totals[kind][key] || (totals[kind][key] = { qty: 0, cases: 0, cat: {} });
+ t.qty += qty; t.cases += 1; t.cat[cat] = (t.cat[cat] || 0) + qty;
+ };
+ const sectionHtml = (sec, cat) => {
+ const rows = sec.list.map(x => {
+ const n = x.need;
+ // Already-installed components are simply left out (shown as "-"): the list is only goods still to prepare.
+ const panelTxt = n.panel ? `<b>${n.panel.qty}</b> x ${n.panel.size}` : "-";
+ const invTxt = n.inverter ? n.inverter.map(i => `${i.model}${i.qty > 1 ? ` x${i.qty}` : ""}`).join("<br/>") : "-";
+ const batTxt = n.battery ? `${n.battery.model}${n.battery.qty > 1 ? ` x${n.battery.qty}` : ""}` : "-";
+ if (n.panel) addTot("panel", n.panel.size, n.panel.qty, cat);
+ if (n.inverter) n.inverter.forEach(i => addTot("inverter", i.model, i.qty, cat));
+ if (n.battery) addTot("battery", n.battery.model, n.battery.qty, cat);
+ return trHtml([agentDisplay(x.c), x.c.customerName || "-", fmtDate(x.submit), `${x.days} day${x.days === 1 ? "" : "s"}`, panelTxt, invTxt, batTxt,
+ x.c.pkg.region ? [x.c.pkg.region, x.c.pkg.district].filter(Boolean).join(" - ") : "-"]);
+ }).join("");
+ const head = `<div style="margin-top:16px;padding:7px 10px;background:${sec.band};color:#fff;font-weight:bold;font-size:13px;">${sec.title} &nbsp;—&nbsp; ${sec.list.length} case${sec.list.length === 1 ? "" : "s"}</div>`;
+ return head + styledTable(["Agent", "Customer", "SEDA Submit Date", "Since", "Panel", "Inverter", "Battery", "Area"], rows || trHtml(["No cases","","","","","","",""]));
+ };
+ const secHtml = sections.map((sec, i) => sectionHtml(sec, i === 0 ? "res" : "oth")).join("");
+ const sumRows = (kind, label) => Object.keys(totals[kind]).sort().map(k => {
+ const t = totals[kind][k];
+ return trHtml([label, k, `<b>${t.qty}</b>`, t.cat.res || 0, t.cat.oth || 0, t.cases]);
+ }).join("");
+ const sumBody = sumRows("panel", "Panel") + sumRows("inverter", "Inverter") + sumRows("battery", "Battery");
+ const byMonth = {};
+ rowsAll.forEach(x => { const m = x.submit.slice(0, 7); byMonth[m] = (byMonth[m] || 0) + 1; });
+ const monthBody = Object.keys(byMonth).sort().map(m => trHtml([monthLabel(m), byMonth[m]])).join("");
+ const html = `${landscapeStyle()}<div class="eternalgy-wide">${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">SEDA Submitted — Goods to Prepare &nbsp;—&nbsp; ${(startDate || endDate) ? `SEDA submitted ${dateRangeLabel(startDate, endDate)}` : `all pending as of ${fmtDate(today)}`}</h1>
+ <div style="font-size:11px;color:#666;margin-bottom:4px;">*Cases whose SEDA is submitted and goods are not installed yet, oldest SEDA submission first. A Panel / Inverter / Battery leaves this list as soon as its install date is filled in; the case leaves when nothing is left to supply.</div>
+ ${secHtml}
+ <div style="font-weight:bold;font-size:14px;margin-top:22px;color:#0B2A4A;">SUMMARY — goods still to prepare</div>
+ ${styledTable(["Item", "Model / Size", "Total Qty", "Residential Qty", "Other Property Qty", "Cases"], sumBody || trHtml(["-","","","","",""]))}
+ <div style="font-weight:bold;font-size:13px;margin-top:14px;color:#0B2A4A;">Cases by SEDA submission month</div>
+ ${styledTable(["Month", "Cases"], monthBody || trHtml(["-",""]))}
+ <div style="margin-top:12px;font-size:13px;">Cases waiting: <b>${rowsAll.length}</b> &nbsp;|&nbsp; Residential: ${sections[0].list.length} &nbsp;|&nbsp; Other Property: ${sections[1].list.length}</div></div>`;
+ return { title: `SEDA Submitted Goods ${fmtDate(today)}`, html };
+}
+
+// A purchasing matrix laid out like the spreadsheet the warehouse already works from: models
+// across the top grouped by category, one customer per row, quantities in the cells, and a
+// column total at the bottom to order against. A component leaves the grid the moment its
+// install date is filled in, so what's left is exactly what still has to be bought.
+
 function buildMaterialRequirementReportDoc(cases) {
  const live = cases.filter(c => !(c.cancellation && c.cancellation.isCancelled) && !installComplete(c));
 
@@ -2591,10 +2742,10 @@ async function saveItemDirectory(list) {
 function emptyShipmentBatch() {
  // createdAt is a plain date (shown to the user); createdAtTs is a full timestamp used only for
  // sorting — two batches made the same day still need to sort by which was actually made first.
- return { id: uid(), label: "", createdAt: todayISO(), createdAtTs: new Date().toISOString(), caseIds: [], shipDates: {}, note: "" };
+ return { id: uid(), label: "", createdAt: todayISO(), createdAtTs: new Date().toISOString(), caseIds: [], qtys: {}, shipDates: {}, note: "" };
 }
 function normalizeShipmentBatch(b) {
- return { ...emptyShipmentBatch(), ...b, caseIds: Array.isArray(b.caseIds) ? b.caseIds : [], shipDates: b.shipDates || {},
+ return { ...emptyShipmentBatch(), ...b, caseIds: Array.isArray(b.caseIds) ? b.caseIds : [], qtys: b.qtys || {}, shipDates: b.shipDates || {},
  // A batch made before createdAtTs existed falls back to its plain date — stable across
  // reloads, unlike defaulting to "now" (which would drift to the top every time it's viewed).
  createdAtTs: b.createdAtTs || b.createdAt || "" };
@@ -2661,7 +2812,7 @@ function batchItemTotals(batch, cases) {
  const totals = {};
  const order = [];
  batchCases.forEach(c => {
- caseShipItems(c).forEach(it => {
+ batchCaseItems(batch, c).forEach(it => {
  const tk = `${it.key}::${it.model}`;
  if (!totals[tk]) { totals[tk] = { ...it, qty: 0 }; order.push(tk); }
  totals[tk].qty += it.qty;
@@ -2669,6 +2820,31 @@ function batchItemTotals(batch, cases) {
  });
  return { totals, order };
 }
+// A customer's goods often ship in 2-3 rounds (installation is not always done in one go), so a
+// batch only carries the quantity picked for THIS batch: batch.qtys[caseId][key::model].
+// Batches made before this existed have no qtys for that customer -> the full ordered qty, as before.
+
+function batchItemQty(batch, c, it) {
+ const q = (batch.qtys || {})[c.id];
+ if (!q) return it.qty;
+ return Number(q[`${it.key}::${it.model}`]) || 0;
+}
+// The customer's ordered goods with the quantity of THIS batch (lines with 0 left out).
+
+function batchCaseItems(batch, c) {
+ return caseOrderedItems(c).map(it => ({ ...it, ordered: it.qty, qty: batchItemQty(batch, c, it) })).filter(it => it.qty > 0);
+}
+// How much of one item (it = a caseOrderedItems line) of case c already sits in OTHER batches.
+
+function qtyInOtherBatches(c, it, batches, excludeBatchId) {
+ let n = 0;
+ (batches || []).forEach(b => {
+ if (b.id === excludeBatchId || !(b.caseIds || []).includes(c.id)) return;
+ n += batchItemQty(b, c, it);
+ });
+ return n;
+}
+
 function batchPendingCount(batch, cases) {
  const { order } = batchItemTotals(batch, cases);
  return order.filter(tk => !batch.shipDates[tk]).length;
@@ -2858,6 +3034,52 @@ function buildInstallOffReminderText(c, number) {
  `Day ${INVERTER_OFF_POLICY_DAYS}th is ${fmtDate(i.dueDate)} (today ${fmtDate(i.today)} = day ${i.day}th)`,
  ].join("\n");
 }
+function buildInverterOffReminderLogDoc(startDate, endDate, cases) {
+ const weekStart = (iso) => {
+ const d = new Date(iso + "T00:00:00Z");
+ const wd = (d.getUTCDay() + 6) % 7; // Monday = 0
+ return new Date(d.getTime() - wd * 86400000).toISOString().slice(0, 10);
+ };
+ const log = [];
+ cases.forEach(c => {
+ [["TNB", c.tnb && c.tnb.reminders], ["Installation", c.install && c.install.offReminders]].forEach(([src, arr]) => {
+ (arr || []).forEach((r, i) => {
+ if (!r.date || ((startDate || endDate) && !inRange(r.date, startDate || null, endDate || null))) return;
+ log.push({ c, src, n: i + 1, r });
+ });
+ });
+ });
+ log.sort((a, b) => (a.r.date + (a.r.time || "")).localeCompare(b.r.date + (b.r.time || "")));
+ const rows = log.map(x => trHtml([fmtDate(x.r.date), x.r.time || "-", x.c.customerName || "-", agentDisplay(x.c), x.src, `#${x.n}`,
+ x.r.day != null ? `Day ${x.r.day}` : "-", fmtRM(x.r.balance), x.r.by || "-"])).join("");
+ // Weekly summary (Mon-Sun) with a count per Agent inside each week.
+ const weeks = {};
+ log.forEach(x => {
+ const w = weekStart(x.r.date);
+ const wk = weeks[w] || (weeks[w] = { total: 0, agents: {}, cases: new Set() });
+ const ag = agentDisplay(x.c) === "-" ? "NO AGENT" : agentDisplay(x.c);
+ wk.total++; wk.agents[ag] = (wk.agents[ag] || 0) + 1; wk.cases.add(x.c.id);
+ });
+ const weekRows = Object.keys(weeks).sort().map(w => {
+ const wk = weeks[w];
+ return trHtml([`${fmtDate(w)} - ${fmtDate(addDaysISO(w, 6))}`, `<b>${wk.total}</b>`, wk.cases.size,
+ Object.keys(wk.agents).sort().map(a => `${a}: ${wk.agents[a]}`).join("<br/>")]);
+ }).join("");
+ const byAgent = {};
+ log.forEach(x => { const ag = agentDisplay(x.c) === "-" ? "NO AGENT" : agentDisplay(x.c); const a = byAgent[ag] || (byAgent[ag] = { n: 0, cases: new Set() }); a.n++; a.cases.add(x.c.id); });
+ const agentRows = Object.keys(byAgent).sort().map(a => trHtml([a, `<b>${byAgent[a].n}</b>`, byAgent[a].cases.size])).join("");
+ const html = `${landscapeStyle()}<div class="eternalgy-wide">${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">Inverter-Off Reminder Log &nbsp;—&nbsp; ${dateRangeLabel(startDate, endDate)}</h1>
+ <div style="font-size:11px;color:#666;margin-bottom:6px;">*Every reminder sent to an Agent through the "Send Reminder" button (TNB tab and Installation tab), by the date it was sent.</div>
+ <div style="font-weight:bold;font-size:14px;color:#0B2A4A;margin-top:10px;">SUMMARY BY WEEK</div>
+ ${styledTable(["Week (Mon - Sun)", "Reminders Sent", "Cases", "Per Agent"], weekRows || trHtml(["No reminders in this range","","",""]))}
+ <div style="font-weight:bold;font-size:14px;color:#0B2A4A;margin-top:14px;">SUMMARY BY AGENT</div>
+ ${styledTable(["Agent", "Reminders Sent", "Cases"], agentRows || trHtml(["-","",""]))}
+ <div style="font-weight:bold;font-size:14px;color:#0B2A4A;margin-top:14px;">DETAIL</div>
+ ${styledTable(["Date", "Time", "Customer", "Agent", "From", "Reminder", "Day", "Balance Then", "Sent By"], rows || trHtml(["No reminders in this range","","","","","","","",""]))}
+ <div style="margin-top:12px;font-size:13px;">Total reminders: <b>${log.length}</b> &nbsp;|&nbsp; Cases reminded: ${new Set(log.map(x => x.c.id)).size}</div></div>`;
+ return { title: `Inverter-Off Reminder Log ${startDate || ""}~${endDate || ""}`, html };
+}
+
 function buildInverterOffReportDoc(cases) {
  const list = cases.filter(c => c.tnb.welcomeDate && !(c.cancellation && c.cancellation.isCancelled) && inverterOffInfo(c).balance > 0)
  .map(c => ({ c, i: inverterOffInfo(c) })).sort((a, b) => b.i.day - a.i.day);
@@ -5552,7 +5774,7 @@ function CaseCard({ c, onClick }) {
 
 /* ---------- Dashboard ---------- */
 
-function Dashboard({ cases, itemDirectory, docLogs, agentDirectory, deliveryOrders }) {
+function Dashboard({ cases, itemDirectory, docLogs, agentDirectory, deliveryOrders, shipmentBatches }) {
  const today = new Date().toISOString().slice(0, 10);
  const monthStart = today.slice(0, 8) + "01";
  const [rangeStart, setRangeStart] = useState(monthStart);
@@ -5646,6 +5868,7 @@ function Dashboard({ cases, itemDirectory, docLogs, agentDirectory, deliveryOrde
  <ReportBtn onClick={() => printReport(buildInverterOffReportDoc(reportCases))}>Inverter-Off Payment Watch</ReportBtn>
  </ReportGroup>
  <ReportGroup label="Installation / O&M / Summary" color={DEPT.install.color}>
+ <ReportBtn onClick={() => printReport(buildInverterOffReminderLogDoc(rangeStart, rangeEnd, reportCases))}>Inverter-Off Reminder Log</ReportBtn>
  <ReportBtn onClick={() => printReport(buildInstallReportDoc(rangeStart, rangeEnd, reportCases))}>Installation Report</ReportBtn>
  <ReportBtn onClick={() => printReport(buildOutstandingAfterInstallReportDoc(reportCases))}>Installed but Not Fully Paid</ReportBtn>
  <ReportBtn onClick={() => printReport(buildInstallQueueReportDoc(reportCases))}>Install Queue</ReportBtn>
@@ -5658,7 +5881,9 @@ function Dashboard({ cases, itemDirectory, docLogs, agentDirectory, deliveryOrde
  tracking installation progress, and the two get read by different people. */}
  <ReportGroup label="Warehouse / Purchasing" color="#7A5C2E">
  <ReportBtn onClick={() => printReport(buildMaterialRequirementReportDoc(reportCases))}>Material Requirement (Purchasing)</ReportBtn>
+ <ReportBtn onClick={() => printReport(buildSedaSubmittedGoodsReportDoc(rangeStart, rangeEnd, reportCases))}>SEDA Submitted - Goods to Prepare</ReportBtn>
  <ReportBtn onClick={() => printReport(buildInstalledMaterialReportDoc(rangeStart, rangeEnd, reportCases))}>Installed Material Report</ReportBtn>
+ <ReportBtn onClick={() => printReport(buildShipmentBatchReportDoc(rangeStart, rangeEnd, shipmentBatches || [], reportCases))}>Shipment Batch Report</ReportBtn>
  <ReportBtn onClick={() => printReport(buildShipmentReportDoc(rangeStart, rangeEnd, reportCases, itemDirectory))}>Shipment Report</ReportBtn>
  <ReportBtn onClick={() => {
  const reportCaseIds = new Set(reportCases.map(c => c.id));
@@ -6899,13 +7124,27 @@ function ShipmentBatchArea({ batches, saveBatch, deleteBatch, cases }) {
  ).slice(0, 8)
  : [];
 
+ // Adding a customer pre-fills each item with what is still NOT in any other batch, so the 2nd
+ // batch of the same customer starts with exactly the remaining goods (editable per item).
  const addCustomer = (caseId) => {
- const next = { ...openBatch, caseIds: [...openBatch.caseIds, caseId] };
- saveBatch(next);
+ const c = cases.find(x => x.id === caseId);
+ const q = {};
+ if (c) caseOrderedItems(c).forEach(it => {
+ q[`${it.key}::${it.model}`] = Math.max(0, it.qty - qtyInOtherBatches(c, it, batches, openBatch.id));
+ });
+ saveBatch({ ...openBatch, caseIds: [...openBatch.caseIds, caseId], qtys: { ...(openBatch.qtys || {}), [caseId]: q } });
  setCustomerQuery("");
  };
  const removeCustomer = (caseId) => {
- saveBatch({ ...openBatch, caseIds: openBatch.caseIds.filter(id => id !== caseId) });
+ const qtys = { ...(openBatch.qtys || {}) }; delete qtys[caseId];
+ saveBatch({ ...openBatch, caseIds: openBatch.caseIds.filter(id => id !== caseId), qtys });
+ };
+ // Change how many of one item go in THIS batch. A legacy customer (no qtys yet) is first
+ // expanded to the full ordered quantities so the other lines don't drop to 0.
+ const setItemQty = (c, tk, value) => {
+ const cur = { ...((openBatch.qtys || {})[c.id] || Object.fromEntries(caseOrderedItems(c).map(it => [`${it.key}::${it.model}`, it.qty]))) };
+ cur[tk] = value === "" ? 0 : Math.max(0, Number(value) || 0);
+ saveBatch({ ...openBatch, qtys: { ...(openBatch.qtys || {}), [c.id]: cur } });
  };
  const setLabel = (label) => saveBatch({ ...openBatch, label });
  const setShipDate = (key, value) => saveBatch({ ...openBatch, shipDates: { ...openBatch.shipDates, [key]: value } });
@@ -6942,6 +7181,8 @@ function ShipmentBatchArea({ batches, saveBatch, deleteBatch, cases }) {
  onMouseEnter={e => e.currentTarget.style.background = "#FBFAF6"}
  onMouseLeave={e => e.currentTarget.style.background = "#fff"}>
  <b>{c.customerName}</b> <span style={{ color: "#9AA2AD", fontSize: 11.5 }}> - {agentDisplay(c)}</span>
+ {(() => { const rem = caseOrderedItems(c).filter(it => it.qty - qtyInOtherBatches(c, it, batches, openBatch.id) > 0).length; const inOther = batches.some(b => b.id !== openBatch.id && b.caseIds.includes(c.id));
+ return inOther ? <span style={{ fontSize: 11, marginLeft: 8, color: rem ? "#C2410C" : "#3C8C63" }}>{rem ? `already in another batch · ${rem} item line(s) still remaining` : "all goods already in other batches"}</span> : null; })()}
  </div>
  ))}
  </div>
@@ -6952,18 +7193,34 @@ function ShipmentBatchArea({ batches, saveBatch, deleteBatch, cases }) {
  {batchCases.length > 0 && (
  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
  {batchCases.map(c => {
- const items = caseShipItems(c);
+ const items = caseOrderedItems(c);
  return (
- <div key={c.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 10px", background: "#FBFAF6", borderRadius: 8, fontSize: 12.5 }}>
- <div>
- <b>{c.customerName || "-"}</b>
- <span style={{ color: "#9AA2AD", marginLeft: 8 }}>
- {items.length ? items.map(it => `${it.label} ${it.model} x${it.qty}`).join("　") : "No Shippable Items"}
- </span>
- </div>
+ <div key={c.id} style={{ padding: "8px 10px", background: "#FBFAF6", borderRadius: 8, fontSize: 12.5 }}>
+ <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+ <div><b>{c.customerName || "-"}</b><span style={{ color: "#9AA2AD", marginLeft: 8 }}>{agentDisplay(c)}</span></div>
  <button onClick={() => removeCustomer(c.id)} style={{ border: "none", background: "none", cursor: "pointer", color: "#C24141" }}>
  <Trash2 size={14} />
  </button>
+ </div>
+ {items.length === 0 ? <div style={{ color: "#9AA2AD", marginTop: 4 }}>No Shippable Items</div> : (
+ <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 4 }}>
+ {items.map(it => {
+ const tk = `${it.key}::${it.model}`;
+ const here = batchItemQty(openBatch, c, it);
+ const other = qtyInOtherBatches(c, it, batches, openBatch.id);
+ const left = it.qty - other - here;
+ return (
+ <div key={tk} style={{ display: "grid", gridTemplateColumns: "minmax(140px,1.4fr) 70px minmax(200px,2fr)", gap: 8, alignItems: "center" }}>
+ <span>{it.label === "Other" ? "" : `${it.label} `}<b>{it.model}</b></span>
+ <NumberInput min="0" value={here} onChange={e => setItemQty(c, tk, e.target.value)} />
+ <span style={{ fontSize: 11.5, color: left < 0 ? "#C24141" : "#9AA2AD", fontWeight: left < 0 ? 700 : 400 }}>
+ Ordered {it.qty}{other ? ` · other batches ${other}` : ""} · {left < 0 ? `OVER by ${-left}` : left === 0 ? "all covered" : `${left} still not in any batch`}
+ </span>
+ </div>
+ );
+ })}
+ </div>
+ )}
  </div>
  );
  })}
@@ -7067,6 +7324,7 @@ function ShipmentBatchArea({ batches, saveBatch, deleteBatch, cases }) {
 // stages). Picking a customer pulls in everything that case is entitled to ship; the Ordered /
 // Shipped elsewhere / Remaining columns come straight from every other DO already on file for
 // that same case, so Admin always sees exactly what's still outstanding.
+
 function DeliveryOrderArea({ deliveryOrders, saveDO, deleteDO, patchCaseInstallSchedule, cases, agentDirectory }) {
  const [openId, setOpenId] = useState(null);
  const [customerQuery, setCustomerQuery] = useState("");
@@ -7539,7 +7797,7 @@ function AdminArea({ cases, deletedCases, restoreCase, view, setView, search, se
  </div>
 
  {view.screen === "dashboard" ? (
- <Dashboard cases={cases} itemDirectory={itemDirectory} docLogs={docLogs} agentDirectory={agentDirectory} deliveryOrders={deliveryOrders} />
+ <Dashboard cases={cases} itemDirectory={itemDirectory} docLogs={docLogs} agentDirectory={agentDirectory} deliveryOrders={deliveryOrders} shipmentBatches={shipmentBatches} />
  ) : view.screen === "agents" ? (
  <AgentDirectoryArea agentDirectory={agentDirectory} saveAgent={saveAgent} deleteAgent={deleteAgent} />
  ) : view.screen === "items" ? (
