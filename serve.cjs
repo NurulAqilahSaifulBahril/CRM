@@ -19,7 +19,7 @@ const ROOT = __dirname;
 
 function parseEnvContent(content) {
   const out = {};
-  for (const line of content.split('\n')) {
+  for (const line of content.split(/\r?\n/)) {
     const m = line.match(/^([A-Z_][A-Z0-9_]*)=(.*)$/);
     if (m) out[m[1]] = m[2].trim();
   }
@@ -56,6 +56,14 @@ function currentPgConfig() {
     token: merged.PG_PROXY_TOKEN,
     configured: !!(merged.PG_PROXY_URL && merged.PG_PROXY_DB && merged.PG_PROXY_TOKEN),
   };
+}
+
+// Separate read-only connection. Case Hub storage continues to use its existing database.
+function prodMainConfig() {
+  const privateFile = path.join(require('os').homedir(), '.codex', 'case-hub-prod-main.env');
+  const local = loadEnvFile(privateFile) || {};
+  const token = process.env.PROD_MAIN_TOKEN || local.PROD_MAIN_TOKEN;
+  return { url: 'https://pg-proxy-production.up.railway.app/api/sql', db: 'prod_main', token };
 }
 
 // Runs one parameterized statement through pg-proxy. Every caller in this file supplies both
@@ -112,6 +120,208 @@ function sendJson(res, status, obj) {
   const data = JSON.stringify(obj);
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(data);
+}
+
+// SEDA registrations identify cases. Linked customer records supply profile details.
+const PROD_CASE_FROM = ' from seda_registration s' +
+  ' left join customer c on c.customer_id = s.linked_customer' +
+  ' left join customer_profile p on p.bubble_id = s.linked_customer ';
+// Registrations usually reference the user's login ID. Older records can
+// reference the agent's own ID instead. Prefer the linked invoice's agent.
+const PROD_CASE_DETAIL_JOINS = `
+  left join lateral (
+    select i.invoice_number, i.invoice_date, i.linked_agent
+    from invoice i where i.linked_seda_registration = s.bubble_id
+    order by i.is_latest desc nulls last, i.id desc limit 1
+  ) i on true
+  left join lateral (
+    select a.name, a.agent_code from agent a
+    where a.linked_user_login = s.agent or a.bubble_id = s.agent
+       or a.linked_user_login = i.linked_agent or a.bubble_id = i.linked_agent
+    order by (a.linked_user_login = s.agent) desc nulls last,
+      (a.bubble_id = s.agent) desc nulls last, a.id desc limit 1
+  ) a on true `;
+const PROD_CASE_FIELDS = [
+  's.id::text as registration_id',
+  "to_char(s.created_date at time zone 'Asia/Kuala_Lumpur', 'YYYY-MM-DD') as created_date",
+  "to_char(i.invoice_date at time zone 'Asia/Kuala_Lumpur', 'YYYY-MM-DD') as issue_date",
+  "coalesce(nullif(s.applicant_name,''), nullif(c.name,''), p.name, '') as customer_name",
+  "coalesce(nullif(s.applicant_ic,''), c.ic_number, '') as ic",
+  "coalesce(nullif(s.applicant_email,''), c.email, '') as email",
+  "coalesce(nullif(s.applicant_phone,''), c.phone, nullif(p.contact,''), p.whatsapp, '') as phone",
+  "coalesce(nullif(s.applicant_tin,''), c.tin, '') as tin",
+  "coalesce(nullif(s.installation_address,''), nullif(s.installation_address_1,''), nullif(c.address,''), p.address, '') as address",
+  "coalesce(a.name,'') as agent_name, coalesce(a.agent_code,'') as agent_code",
+  "coalesce(s.phase_type,'') as phase_type, coalesce(s.state,'') as state",
+  "coalesce(i.invoice_number,'') as invoice_number"
+].join(', ');
+
+async function handleProdMainCases(req, res) {
+  const cfg = prodMainConfig();
+  if (!cfg.token) return sendJson(res, 503, { error: 'prod_main is not configured.' });
+  let payload;
+  try { payload = await readJsonBody(req); } catch { return sendJson(res, 400, { error: 'Invalid JSON body' }); }
+  const id = String(payload.id || '');
+  const search = String(payload.search || '').trim();
+  if (id && !/^\d{1,12}$/.test(id)) return sendJson(res, 400, { error: 'Invalid registration ID' });
+  if (!id && (search.length < 2 || search.length > 100)) return sendJson(res, 400, { error: 'Enter at least two search characters.' });
+  try {
+    const sql = id
+      ? 'select ' + PROD_CASE_FIELDS + PROD_CASE_FROM + PROD_CASE_DETAIL_JOINS + ' where s.id::text = $1 limit 1'
+      : "select distinct s.id::text as registration_id, " +
+        "coalesce(nullif(s.applicant_name,''), nullif(c.name,''), p.name, '') as customer_name, " +
+        "to_char(s.created_date at time zone 'Asia/Kuala_Lumpur', 'YYYY-MM-DD') as created_date " +
+        PROD_CASE_FROM +
+        " where strpos(lower(concat_ws(' ', s.applicant_name, c.name, p.name, s.id::text, c.customer_id)), lower($1)) > 0" +
+        ' order by created_date desc nulls last limit 30';
+    const out = await runSqlOnce(cfg, sql, [id || search]);
+    sendJson(res, 200, { rows: out.rows || [] });
+  } catch (e) {
+    console.error('prod_main read failed:', e.message);
+    sendJson(res, 502, { error: 'Could not read prod_main. Please try again.' });
+  }
+}
+
+// Customer records can be duplicated. Only recover a missing email when
+// both the normalized name and phone match, and the email is unambiguous.
+function normalizedCustomerName(expr) {
+  return "regexp_replace(regexp_replace(regexp_replace(lower(coalesce(" + expr +
+    ",'')), '[(][^)]*[)]', '', 'g'), '^(mr|mrs|ms|mdm|dr)[[:space:]]+', '', 'i'), '[^a-z0-9]', '', 'g')";
+}
+
+// Look up the invoice number entered in the Case ID field. Case Hub displays
+// a CASE- prefix, while production invoice numbers use INV-.
+async function handleProdMainCaseId(req, res) {
+  const cfg = prodMainConfig();
+  if (!cfg.token) return sendJson(res, 503, { error: 'prod_main is not configured.' });
+  let payload;
+  try { payload = await readJsonBody(req); } catch { return sendJson(res, 400, { error: 'Invalid JSON body' }); }
+  const number = String(payload.caseId || '').trim().toUpperCase().replace(/^(CASE-|INV-)/, '');
+  if (!/^[A-Z0-9]{4,30}$/.test(number)) return sendJson(res, 400, { error: 'Invalid case ID' });
+  try {
+    const out = await runSqlOnce(cfg, `
+      select i.invoice_number,
+        to_char(i.invoice_date at time zone 'Asia/Kuala_Lumpur', 'YYYY-MM-DD') as issue_date,
+        i.status as invoice_status, i.case_status, i.package_type, i.total_amount,
+        i.paid_amount, i.balance_due, i.paid,
+        coalesce(a.name, '') as agent_name, coalesce(a.agent_code, '') as agent_code,
+        coalesce(nullif(s.applicant_name,''), nullif(c.name,''), i.customer_name_snapshot, '') as customer_name,
+        coalesce(nullif(s.applicant_email,''), nullif(c.email,''), nullif(i.customer_email_snapshot,''), matched.email, '') as email,
+        (nullif(s.applicant_email,'') is null and nullif(c.email,'') is null
+          and nullif(i.customer_email_snapshot,'') is null and matched.email is not null) as email_matched,
+        coalesce(nullif(s.applicant_phone,''), nullif(c.phone,''), i.customer_phone_snapshot, '') as phone,
+        coalesce(nullif(s.installation_address,''), nullif(s.installation_address_1,''), nullif(c.address,''), i.customer_address_snapshot, '') as address,
+        coalesce(nullif(s.applicant_ic,''), c.ic_number, '') as ic,
+        coalesce(nullif(s.applicant_tin,''), c.tin, '') as tin,
+        s.bubble_id as registration_id,
+        p.package_name, p.type as property_type, p.panel_qty,
+        coalesce(nullif(p.invoice_desc,''), (
+          select ii.description from invoice_item ii where ii.linked_invoice = i.bubble_id
+            and ii.is_a_package = true order by ii.sort nulls last, ii.id limit 1
+        )) as package_description,
+        pp.name as panel_model, pp.description as panel_description, pp.solar_output_rating as panel_watt,
+        ip.name as inverter_model, ip.description as inverter_description,
+        s.phase_type, s.nem_type, s.state, s.city,
+        coalesce(extra.inverters, '[]'::jsonb) as extra_inverters,
+        coalesce(discounts.entries, '[]'::jsonb) as discounts,
+        battery.model as battery_model, battery.description as battery_description, battery.qty as battery_qty,
+        coalesce(payments.entries, '[]'::jsonb) as payment_records
+      from invoice i
+      left join seda_registration s on s.bubble_id = i.linked_seda_registration
+      left join customer c on c.customer_id = i.linked_customer
+      left join package p on p.bubble_id = coalesce(nullif(i.linked_package,''), (
+        select ii.linked_package from invoice_item ii
+        where ii.linked_invoice = i.bubble_id and ii.is_a_package = true
+        order by ii.sort nulls last, ii.id limit 1
+      ))
+      left join product pp on pp.bubble_id = p.panel
+      left join product ip on ip.bubble_id = p.inverter_1
+      left join lateral (
+        select jsonb_agg(jsonb_build_object('model', pr.name, 'description', pr.description, 'qty', '1') order by v.ord) as inverters
+        from (values (2, p.inverter_2), (3, p.inverter_3), (4, p.inverter_4)) v(ord, product_id)
+        join product pr on pr.bubble_id = v.product_id
+      ) extra on true
+      left join lateral (
+        select jsonb_agg(jsonb_build_object('description', coalesce(ii.description,'Discount'), 'amount', abs(ii.amount)) order by ii.sort nulls last, ii.id) as entries
+        from invoice_item ii where ii.linked_invoice = i.bubble_id
+          and (lower(ii.inv_item_type) = 'discount' or ii.amount < 0)
+          and ii.amount is not null
+      ) discounts on true
+      left join lateral (
+        select pr.name as model, pr.description, pi.qty
+        from unnest(p.linked_package_item) ref(id)
+        join package_item pi on pi.bubble_id = ref.id
+        join product pr on pr.bubble_id = pi.product
+        join category cat on cat.bubble_id = pr.linked_category
+        where cat.category_name ilike '%battery%'
+        order by pi.sort nulls last, pi.id limit 1
+      ) battery on true
+      left join lateral (
+        select jsonb_agg(jsonb_build_object(
+          'source_id', coalesce(nullif(pay.bubble_id,''), pay.id::text),
+          'date', to_char(pay.payment_date at time zone 'Asia/Kuala_Lumpur', 'YYYY-MM-DD'),
+          'amount', pay.amount, 'bank', pay.issuer_bank,
+          'mode', coalesce(nullif(pay.payment_method_v2,''), pay.payment_method),
+          'note', pay.remark, 'verified_by', pay.verified_by
+        ) order by pay.payment_date nulls last, pay.payment_index nulls last, pay.id) as entries
+        from payment pay
+        where pay.linked_invoice = i.bubble_id or pay.bubble_id = any(i.linked_payment)
+      ) payments on true
+      left join lateral (
+        select case when count(distinct lower(trim(other.email))) = 1 then min(trim(other.email)) end as email
+        from customer other
+        where nullif(s.applicant_email,'') is null and nullif(c.email,'') is null
+          and nullif(i.customer_email_snapshot,'') is null
+          and nullif(trim(other.email),'') is not null
+          and regexp_replace(coalesce(c.phone,''), '[^0-9]', '', 'g') <> ''
+          and regexp_replace(coalesce(other.phone,''), '[^0-9]', '', 'g') =
+              regexp_replace(coalesce(c.phone,''), '[^0-9]', '', 'g')
+          and ${normalizedCustomerName('c.name')} <> ''
+          and ${normalizedCustomerName('other.name')} = ${normalizedCustomerName('c.name')}
+      ) matched on true
+      left join lateral (
+        select a.name, a.agent_code from agent a
+        where a.linked_user_login = i.linked_agent or a.bubble_id = i.linked_agent
+           or a.linked_user_login = s.agent or a.bubble_id = s.agent
+        order by (a.linked_user_login = i.linked_agent) desc nulls last,
+          (a.bubble_id = i.linked_agent) desc nulls last, a.id desc limit 1
+      ) a on true
+      where upper(i.invoice_number) = $1 and coalesce(i.is_deleted, false) = false
+      order by i.is_latest desc nulls last, i.id desc limit 1
+    `, ['INV-' + number]);
+    const record = (out.rows || [])[0] || null;
+    let installation = null, installationUnavailable = false;
+    if (record) {
+      const local = currentPgConfig();
+      if (!local.configured) installationUnavailable = true;
+      else {
+        try {
+          const jobs = await runSqlOnce(local, `
+            select invoice_number,
+              to_char(installation_date, 'YYYY-MM-DD') as installation_date,
+              to_char(preferred_installation_date, 'YYYY-MM-DD') as preferred_date,
+              to_char(second_preferred_installation_date, 'YYYY-MM-DD') as second_preferred_date,
+              to_char(delivery_date, 'YYYY-MM-DD') as delivery_date,
+              to_char(arrival_date, 'YYYY-MM-DD') as arrival_date,
+              preferred_installation_time, arrival_time, schedule_status, installation_approval_status,
+              delivery_status, customer_availability_status, availability_remarks,
+              panel_details, inverter_battery, wiring_details, battery_details, stock_details,
+              installation_remarks, remarks
+            from installation_jobs where upper(trim(invoice_number)) = upper($1)
+            order by updated_at desc nulls last, id desc limit 1
+          `, [record.invoice_number]);
+          installation = (jobs.rows || [])[0] || null;
+        } catch (e) {
+          console.error('installation lookup failed:', e.message);
+          installationUnavailable = true;
+        }
+      }
+    }
+    sendJson(res, 200, { record, installation, installationUnavailable });
+  } catch (e) {
+    console.error('prod_main case ID lookup failed:', e.message);
+    sendJson(res, 502, { error: 'Could not read prod_main. Please try again.' });
+  }
 }
 
 async function handlePgRead(req, res) {
@@ -205,9 +415,9 @@ const TYPES = {
 function serveStatic(entry, req, res) {
   const url = decodeURIComponent(req.url.split('?')[0]);
   const rel = url === '/' ? entry : url.replace(/^\/+/, '');
-  const file = path.join(ROOT, rel);
-
-  if (!file.startsWith(ROOT)) {
+  const file = path.resolve(ROOT, rel);
+  if (!file.startsWith(ROOT + path.sep) || rel.split(/[\\/]/).some(part => part.startsWith('.')) ||
+      !['.html', '.js', '.css', '.svg', '.png', '.jpg', '.ico'].includes(path.extname(file).toLowerCase())) {
     res.writeHead(403).end('Forbidden');
     return;
   }
@@ -464,6 +674,8 @@ function createServer({ entry }) {
     if (req.method === 'POST' && url === '/api/pg/read') return requireStaff(req, res, handlePgRead);
     if (req.method === 'POST' && url === '/api/pg/write') return requireStaff(req, res, handlePgWrite);
     if (req.method === 'POST' && url === '/api/pg/delete') return requireStaff(req, res, handlePgDelete);
+    if (req.method === 'POST' && url === '/api/prod-main/cases') return requireStaff(req, res, handleProdMainCases);
+    if (req.method === 'POST' && url === '/api/prod-main/case-id') return requireStaff(req, res, handleProdMainCaseId);
     if (req.method === 'POST' && url === '/api/referral/get') return handleReferralGet(req, res);
     if (req.method === 'POST' && url === '/api/referral/submit') return handleReferralSubmit(req, res);
     if (req.method === 'GET' && url === '/api/version') return sendJson(res, 200, { version: appVersion() });

@@ -462,6 +462,96 @@ function emptyCase() {
 /* ---------- derived calculations ---------- */
 
 function paymentTotal(c) { return c.payment.records.reduce((s, r) => s + (Number(r.amount) || 0), 0); }
+function importedPaymentLabel(row) {
+ if (row.paid === true) return "FULL PAYMENT";
+ if (row.total_amount == null || row.paid_amount == null) {
+   const status = String(row.invoice_status || "").trim().toUpperCase();
+   return status === "PAID" ? "FULL PAYMENT" : "";
+ }
+ const total = Number(row.total_amount), paid = Number(row.paid_amount);
+ if (total > 0 && paid >= total) return "FULL PAYMENT";
+ if (paid > 0 && total > 0) return Math.round(paid / total * 100) + "% PAID";
+ return paid === 0 ? "NO PAYMENT" : "";
+}
+function importedCaseStatus(c) {
+ const value = c.prodMainGeneral?.status;
+ return value ? String(value).replace(/_/g, " ").toUpperCase() : "";
+}
+function importedPaymentStatus(c) {
+ const source = c.prodMainGeneral;
+ if (!source?.paymentStatus) return "";
+ if (!Array.isArray(source.paymentSnapshot)) return c.payment.records.length ? "" : source.paymentStatus;
+ const current = c.payment.records.map(r => [r.id, String(r.amount || "")]);
+ return JSON.stringify(current) === JSON.stringify(source.paymentSnapshot) ? source.paymentStatus : "";
+}
+function paymentBadgeColor(c, pct) {
+ const label = importedPaymentStatus(c);
+ const percent = label === "FULL PAYMENT" ? 100 : label === "NO PAYMENT" ? 0 : label ? parseInt(label, 10) || 0 : pct;
+ return percent >= 100 ? "#3C8C63" : percent >= 60 ? "#C89B3C" : percent > 0 ? "#D98C3D" : "#9AA2AD";
+}
+function ProdMainPaymentInfo({ c }) {
+ if (!importedPaymentStatus(c)) return null;
+ const source = c.prodMainGeneral;
+ return <div style={{ fontSize: 10.5, color: "#6B7686", marginTop: 4 }}>
+   prod_main{source.paidAmount != null && " · Paid " + fmtMoney2(source.paidAmount)}
+   {source.balanceDue != null && " · Balance " + fmtMoney2(source.balanceDue)}
+ </div>;
+}
+function importedPackage(row) {
+ const result = {};
+ const match = (values, value) => values.find(v => v.toUpperCase() === String(value || "").trim().toUpperCase());
+ const name = String(row.package_name || "");
+ const property = match(PROPERTY_TYPES.map(p => p.v), row.property_type);
+ const phase = match(PHASE_TYPES, row.phase_type) || (name.toUpperCase().includes("[3P]") ? "Three Phase" : name.toUpperCase().includes("[1P]") ? "Single Phase" : "");
+ const systemText = String(row.nem_type || "") + " " + name + " " + String(row.package_description || "");
+ const system = SYSTEM_TYPES.find(v => new RegExp("(^|[^A-Z])" + v + "([^A-Z]|$)", "i").test(systemText));
+ const region = match(MALAYSIA_STATES, row.state);
+ if (property) result.propertyType = property;
+ if (phase) result.phaseType = phase;
+ if (system) result.systemType = system;
+ if (region) result.region = region;
+ if (row.city) result.district = String(row.city).trim();
+ if (row.panel_qty != null) result.panelCount = String(row.panel_qty);
+ if (row.panel_model) result.panelModel = row.panel_model.trim();
+ if (row.panel_description) result.panelDescription = row.panel_description.trim();
+ if (row.panel_watt != null) result.panelSizeW = String(row.panel_watt);
+ if (row.inverter_model) result.inverterModel = row.inverter_model.trim();
+ if (row.inverter_description) result.inverterDescription = row.inverter_description.trim();
+ if (Array.isArray(row.extra_inverters) && row.extra_inverters.length) {
+   result.inverterEntries = row.extra_inverters.map(e => ({ id: uid(), model: (e.model || "").trim(), description: (e.description || "").trim(), qty: e.qty || "1" }));
+ }
+ if (row.battery_model) result.battery = { model: row.battery_model.trim(), description: (row.battery_description || "").trim(), qty: String(row.battery_qty || 1), price: "" };
+ const discounts = (row.discounts || []).filter(d => Number(d.amount) > 0)
+   .map(d => ({ id: uid(), description: d.description || "Discount", amount: String(d.amount) }));
+ if (row.total_amount != null && Number.isFinite(Number(row.total_amount))) {
+   result.basePrice = String(Math.round((Number(row.total_amount) + discounts.reduce((s, d) => s + Number(d.amount), 0)) * 100) / 100);
+   result.discountEntries = discounts;
+ }
+ return result;
+}
+function InstallationSourceInfo({ source }) {
+ if (!source) return null;
+ const fields = [
+   ["Installation date", source.installation_date && fmtDate(source.installation_date)],
+   ["Preferred date", source.preferred_date && fmtDate(source.preferred_date)],
+   ["Second preferred date", source.second_preferred_date && fmtDate(source.second_preferred_date)],
+   ["Delivery date", source.delivery_date && fmtDate(source.delivery_date)],
+   ["Arrival date", source.arrival_date && fmtDate(source.arrival_date)],
+   ["Preferred time", source.preferred_installation_time], ["Arrival time", source.arrival_time],
+   ["Schedule status", source.schedule_status], ["Approval status", source.installation_approval_status],
+   ["Delivery status", source.delivery_status], ["Availability", source.customer_availability_status],
+   ["Panel details", source.panel_details], ["Inverter / battery", source.inverter_battery],
+   ["Wiring", source.wiring_details], ["Battery", source.battery_details], ["Stock", source.stock_details],
+   ["Availability remarks", source.availability_remarks], ["Installation remarks", source.installation_remarks],
+   ["Remarks", source.remarks]
+ ].filter(([, value]) => value);
+ return <div style={{ background: "#F0F6FB", border: "1px solid #CFE2F0", borderRadius: 10, padding: 12 }}>
+   <div style={{ fontSize: 12, fontWeight: 700, color: "#2C5F8A", marginBottom: 8 }}>Installation from NUrul_DB · {source.invoice_number}</div>
+   <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 9 }}>
+     {fields.map(([label, value]) => <Info key={label} label={label} value={value} />)}
+   </div>
+ </div>;
+}
 function paymentPercent(c) {
  const price = Number(c.pkg.sellingPrice) || 0;
  if (!price) return 0;
@@ -3823,8 +3913,129 @@ function TabHistory({ c, deptKey }) {
  );
 }
 
-function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDirectory, logDoc, actorName, existingCases }) {
+function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDirectory, logDoc, actorName, existingCases, isNew }) {
  const [c, setC] = useState(initial);
+ const [caseLookup, setCaseLookup] = useState("");
+ useEffect(() => {
+   if (!isNew) return;
+   const number = (c.caseNumber || "").trim().toUpperCase().replace(/^(CASE-|INV-)/, "");
+   setC(prev => {
+     const old = prev.prodMainGeneral;
+     if (!old || old.caseId === number) return prev;
+     const profile = old.profile || {};
+     const cleared = {};
+     for (const key of ["customerName", "customerEmail", "customerPhone", "installAddress", "ic", "tin"]) {
+       if (profile[key] && prev[key] === profile[key]) cleared[key] = "";
+     }
+     const packageReset = {};
+     for (const [key, value] of Object.entries(old.packageSnapshot || {})) {
+       if (JSON.stringify(prev.pkg[key]) === JSON.stringify(value)) packageReset[key] = initial.pkg[key];
+     }
+     const oldInstall = prev.installationSource;
+     return { ...prev, ...cleared, pkg: { ...prev.pkg, ...packageReset }, prodMainGeneral: null, installationSource: null,
+       install: { ...prev.install, deliveryDate: oldInstall?.installation_date && prev.install.deliveryDate === oldInstall.installation_date ? initial.install.deliveryDate : prev.install.deliveryDate },
+       delivery: { ...prev.delivery, deliveryDate: oldInstall?.delivery_date && prev.delivery.deliveryDate === oldInstall.delivery_date ? initial.delivery.deliveryDate : prev.delivery.deliveryDate },
+       payment: { ...prev.payment, records: prev.payment.records.filter(r => r.prodMainInvoice !== old.invoiceNumber) },
+       createdAt: prev.createdAt === old.issueDate ? "" : prev.createdAt,
+       agentName: prev.agentName === old.agentName ? "" : prev.agentName,
+       agentCode: prev.agentName === old.agentName ? "" : prev.agentCode };
+   });
+   if (!/^[A-Z0-9]{4,30}$/.test(number)) { setCaseLookup(""); return; }
+   const controller = new AbortController();
+   setCaseLookup("Looking up case in prod_main...");
+   const timer = setTimeout(async () => {
+     try {
+       const response = await fetch("/api/prod-main/case-id", {
+         method: "POST", headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({ caseId: number }), signal: controller.signal
+       });
+       const data = await response.json();
+       if (!response.ok) throw new Error(data.error || "Lookup failed.");
+       if (controller.signal.aborted) return;
+       const row = data.record;
+       if (!row) { setCaseLookup("No matching invoice in prod_main."); return; }
+       const status = row.case_status || row.invoice_status || "";
+       const paymentStatus = importedPaymentLabel(row);
+       const solar = !!row.registration_id || /solar/i.test(row.package_type || "");
+       const packageSnapshot = importedPackage(row);
+       const payments = (row.payment_records || []).filter(r => Number(r.amount) > 0).map(r => ({
+         id: "prod-payment-" + r.source_id, prodMainInvoice: row.invoice_number,
+         date: r.date || "", amount: String(r.amount), bank: r.bank || "", paymentMode: r.mode || "",
+         note: r.note || "", verifiedDate: "", sourceVerifiedBy: r.verified_by || "", orNo: ""
+       }));
+       setC(prev => ({
+         ...prev, prodMainGeneral: { caseId: number, invoiceNumber: row.invoice_number,
+           status, paymentStatus, issueDate: row.issue_date || "", agentName: row.agent_name || "",
+           paidAmount: row.paid_amount, totalAmount: row.total_amount, balanceDue: row.balance_due,
+           paymentSnapshot: (prev.payment.records.length ? prev.payment.records : payments).map(r => [r.id, String(r.amount || "")]),
+           packageName: row.package_name || "", packageSnapshot,
+           profile: { customerName: row.customer_name || "", customerEmail: row.email || "",
+             customerPhone: row.phone || "", installAddress: row.address || "", ic: row.ic || "", tin: row.tin || "" } },
+         createdAt: row.issue_date || prev.createdAt,
+         agentName: row.agent_name || prev.agentName, agentCode: row.agent_code || prev.agentCode,
+         customerName: prev.customerName || row.customer_name || "",
+         customerEmail: prev.customerEmail || row.email || "", customerPhone: prev.customerPhone || row.phone || "",
+         installAddress: prev.installAddress || row.address || "", ic: prev.ic || row.ic || "", tin: prev.tin || row.tin || "",
+         pkg: { ...prev.pkg, ...packageSnapshot, packageType: solar ? "Solar Package" : prev.pkg.packageType },
+         payment: { ...prev.payment, records: prev.payment.records.length ? prev.payment.records : payments },
+         installationSource: data.installation || null,
+         install: { ...prev.install, deliveryDate: prev.install.deliveryDate || data.installation?.installation_date || "" },
+         delivery: { ...prev.delivery, deliveryDate: prev.delivery.deliveryDate || data.installation?.delivery_date || "" }
+       }));
+       setCaseLookup("Loaded " + row.invoice_number + " from prod_main." +
+         (row.package_name ? " Package: " + row.package_name + "." : " No linked package found.") +
+         (payments.length ? " " + payments.length + " payment record(s) found. Review the Payment tab." : " No positive payment records found.") +
+         (data.installationUnavailable ? " Installation lookup unavailable." : data.installation ? " Installation data loaded from NUrul_DB." : " No matching installation job.") +
+         (row.email_matched ? " Email matched by customer name and phone. Please verify." : ""));
+     } catch (e) { if (!controller.signal.aborted) setCaseLookup(e.message); }
+   }, 500);
+   return () => { clearTimeout(timer); controller.abort(); };
+ }, [c.caseNumber, isNew]);
+ const [prodSearch, setProdSearch] = useState("");
+ const [prodRows, setProdRows] = useState([]);
+ const [prodStatus, setProdStatus] = useState("");
+ const [prodBusy, setProdBusy] = useState(false);
+ const requestProd = async (body) => {
+   const response = await fetch("/api/prod-main/cases", {
+     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+   });
+   const data = await response.json();
+   if (!response.ok) throw new Error(data.error || "Could not read prod_main.");
+   return data.rows || [];
+ };
+ const searchProd = async () => {
+   if (prodSearch.trim().length < 2 || prodBusy) return;
+   setProdBusy(true); setProdRows([]); setProdStatus("Searching...");
+   try {
+     const rows = await requestProd({ search: prodSearch.trim() });
+     setProdRows(rows); setProdStatus(rows.length ? "Select a registration to fill the form." : "No matching registrations.");
+   } catch (e) { setProdStatus(e.message); }
+   finally { setProdBusy(false); }
+ };
+ const importProd = async (id) => {
+   if (prodBusy) return;
+   setProdBusy(true);
+   try {
+     const [row] = await requestProd({ id });
+     if (!row) throw new Error("Registration not found.");
+     if ((c.customerName || c.ic || c.customerEmail || c.customerPhone || c.installAddress || c.tin || c.agentName || c.createdAt) &&
+         !window.confirm("Replace the matching form fields with values from this registration?")) return;
+     setC(prev => ({
+       ...prev, prodMainRegistrationId: row.registration_id,
+       createdAt: row.issue_date || row.created_date || prev.createdAt,
+       customerName: row.customer_name || "", ic: row.ic || "", customerEmail: row.email || "",
+       customerPhone: row.phone || "", tin: row.tin || "", installAddress: row.address || "",
+       agentName: row.agent_name || "", agentCode: row.agent_code || "",
+       pkg: { ...prev.pkg, phaseType: PHASE_TYPES.find(p => p.toLowerCase() === (row.phase_type || "").toLowerCase()) || prev.pkg.phaseType }
+     }));
+     setProdRows([]); setProdStatus(
+       "Registration loaded." + (row.invoice_number ? " Linked invoice: " + row.invoice_number + "." : "") +
+       (!row.agent_name ? " No linked agent was found; select the agent manually." : "") +
+       " Review the fields and enter the Case ID before saving."
+     );
+   } catch (e) { setProdStatus(e.message); }
+   finally { setProdBusy(false); }
+ };
  // After Save, the parent hands back the just-saved case (with the new edit-history entry
  // attached) as a fresh `initial` — but this form's own state was only seeded from `initial`
  // once, on mount, so without this it silently missed every entry created by its own Save
@@ -4168,19 +4379,33 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  <button onClick={handleSave} style={btnPrimary}><Save size={14} /> Save Case</button>
  </div>
  </div>
+ {isNew && <div style={{ background: "#F0F6FB", border: "1px solid #CFE2F0", borderRadius: 10, padding: 12 }}>
+   <div style={{ fontWeight: 700, marginBottom: 6 }}>Import from prod_main</div>
+   <form onSubmit={e => { e.preventDefault(); searchProd(); }} style={{ display: "flex", gap: 8 }}>
+     <TextInput value={prodSearch} onChange={e => setProdSearch(e.target.value)} placeholder="Customer name or registration ID" />
+     <button type="submit" disabled={prodBusy || prodSearch.trim().length < 2} style={btnGhost}>Search</button>
+   </form>
+   {prodStatus && <div role="status" style={{ fontSize: 12, marginTop: 6 }}>{prodStatus}</div>}
+   {prodRows.map(row => <button key={row.registration_id} type="button" disabled={prodBusy}
+     onClick={() => importProd(row.registration_id)}
+     style={{ ...btnGhost, display: "flex", width: "100%", marginTop: 5, textAlign: "left" }}>
+     {row.customer_name || "Unnamed"} · Registration {row.registration_id} · {fmtDate(row.created_date)}
+   </button>)}
+ </div>}
  <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
  <HeaderCard title="GENERAL INFORMATION">
  <div style={{ background: "#F0F6FB", border: "1px solid #CFE2F0", borderRadius: 10, padding: "10px 12px", marginBottom: 12 }}>
  <div style={{ fontSize: 10.5, fontWeight: 700, color: "#2C5F8A", letterSpacing: 0.5 }}>CASE ID</div>
  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
  <span style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 16, fontWeight: 700, color: "#0B2A4A" }}>CASE-</span>
- <input value={c.caseNumber} onChange={e => set("caseNumber", e.target.value.toUpperCase())}
+ <input value={c.caseNumber} onChange={e => set("caseNumber", e.target.value.toUpperCase().replace(/^(CASE-|INV-)/, ""))}
  placeholder="Custom No."
  style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 16, fontWeight: 700, color: "#0B2A4A",
  border: c.caseNumber ? "none" : "1px solid #C24141", borderRadius: 6,
  background: c.caseNumber ? "transparent" : "#FBEAEA", outline: "none", flex: 1, minWidth: 80,
  padding: c.caseNumber ? 0 : "2px 6px", textTransform: "uppercase" }} />
  </div>
+ {isNew && caseLookup && <div role="status" style={{ marginTop: 5, fontSize: 11.5, color: "#2C5F8A" }}>{caseLookup}</div>}
  {duplicateCase && (
  <div style={{ marginTop: 6, fontSize: 12, fontWeight: 700, color: "#C24141" }}>
  This Case ID is already used by {duplicateCase.customerName || "another case"} — cannot be duplicated.
@@ -4193,7 +4418,7 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  style={{ padding: "5px 7px", fontSize: 12, ...(!c.createdAt ? { borderColor: "#C24141", background: "#FBEAEA" } : {}) }} />
  </Field>
  <Field label="Status">
- <div style={{ paddingTop: 4 }}><Badge color={stage.color}>{stage.label} - {stage.en}</Badge></div>
+ <div style={{ paddingTop: 4 }}><Badge color={importedCaseStatus(c) ? "#2C5F8A" : stage.color}>{importedCaseStatus(c) || `${stage.label} - ${stage.en}`}</Badge></div>
  </Field>
  <Field label="Package Type">
  <div style={{ paddingTop: 4, display: "flex", gap: 6, alignItems: "center" }}>
@@ -4207,9 +4432,10 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  {/* Payment standing at a glance — saves opening the Payment tab just to see if it's settled. */}
  <Field label="Payment Status">
  <div style={{ paddingTop: 4 }}>
- <Badge color={pct >= 100 ? "#3C8C63" : pct >= 60 ? "#C89B3C" : pct > 0 ? "#D98C3D" : "#9AA2AD"}>
- {pct >= 100 ? "FULL PAYMENT" : pct > 0 ? `${pct}% PAID` : "NO PAYMENT"}
+ <Badge color={paymentBadgeColor(c, pct)}>
+ {importedPaymentStatus(c) || (pct >= 100 ? "FULL PAYMENT" : pct > 0 ? `${pct}% PAID` : "NO PAYMENT")}
  </Badge>
+ <ProdMainPaymentInfo c={c} />
  </div>
  </Field>
  </div>
@@ -4224,7 +4450,8 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  }}
  />
  ) : (
- <div style={{ fontSize: 12, color: "#B5AE9E" }}>No agents registered yet</div>
+ <TextInput value={c.agentName} onChange={e => set("agentName", e.target.value)}
+   placeholder="Agent name" style={{ padding: "5px 7px", fontSize: 12 }} />
  )}
  </Field>
 
@@ -4734,11 +4961,14 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  style={{ padding: "5px 6px", fontSize: 11.5, ...(!r.date && Number(r.amount) > 0 ? { borderColor: "#C24141", background: "#FBEAEA" } : {}) }} />
  <NumberInput value={r.amount} onChange={e => updatePayment(r.id, "amount", e.target.value)} placeholder="Amount" style={{ padding: "5px 6px", fontSize: 11.5 }} />
  <Select value={r.bank} onChange={e => updatePayment(r.id, "bank", e.target.value)}
- options={[{ value: "", label: "—" }, ...BANK_OPTIONS]} style={{ padding: "5px 6px", fontSize: 11.5 }} />
+ options={[{ value: "", label: "—" }, ...BANK_OPTIONS, ...(r.bank && !BANK_OPTIONS.includes(r.bank) ? [r.bank] : [])]} style={{ padding: "5px 6px", fontSize: 11.5 }} />
  <Select value={r.paymentMode} onChange={e => updatePayment(r.id, "paymentMode", e.target.value)}
- options={[{ value: "", label: "—" }, ...PAYMENT_MODE_OPTIONS]} style={{ padding: "5px 6px", fontSize: 11.5 }} />
+ options={[{ value: "", label: "—" }, ...PAYMENT_MODE_OPTIONS, ...(r.paymentMode && !PAYMENT_MODE_OPTIONS.includes(r.paymentMode) ? [r.paymentMode] : [])]} style={{ padding: "5px 6px", fontSize: 11.5 }} />
+ <div>
  <DateInputDMY value={r.verifiedDate || ""} onChange={e => updatePayment(r.id, "verifiedDate", e.target.value)}
  style={{ padding: "5px 6px", fontSize: 11.5, ...(r.verifiedDate ? { borderColor: "#3C8C63", background: "#EAF5EE" } : {}) }} />
+ {r.sourceVerifiedBy && <div style={{ fontSize: 10, color: "#3C8C63" }}>Source verified by {r.sourceVerifiedBy}</div>}
+ </div>
  <TextInput value={r.note} onChange={e => updatePayment(r.id, "note", e.target.value)} placeholder="Deposit / Balance…" style={{ padding: "5px 6px", fontSize: 11.5 }} />
  <TextInput value={r.orNo || ""} onChange={e => updatePayment(r.id, "orNo", e.target.value)} placeholder="OR No." style={{ padding: "5px 6px", fontSize: 11.5 }} />
  <button onClick={() => removePayment(r.id)} style={{ border: "none", background: "none", cursor: "pointer", color: "#C24141", padding: 0 }}>
@@ -4855,6 +5085,7 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
 
  {tab === "install" && (
  <>
+ <InstallationSourceInfo source={c.installationSource} />
  {c.payment.isLoanCase && !c.payment.loReceivedDate && (
  <div style={{ background: "#FBEAEA", border: "1px solid #E3A9A9", borderRadius: 10, padding: "10px 14px", display: "flex", alignItems: "center", gap: 8 }}>
  <span style={{ fontSize: 18 }}>⚠️</span>
@@ -5426,7 +5657,7 @@ function CaseDetailReadOnly({ c, isAgentView, logDoc, actorName }) {
  <Info label="Date of Issue" value={c.createdAt ? fmtDate(c.createdAt) : "-"} mono />
  <div>
  <div style={{ fontSize: 11, color: "#9AA2AD", fontWeight: 600, marginBottom: 4 }}>Status</div>
- <Badge color={stage.color}>{stage.label} - {stage.en}</Badge>
+ <Badge color={importedCaseStatus(c) ? "#2C5F8A" : stage.color}>{importedCaseStatus(c) || `${stage.label} - ${stage.en}`}</Badge>
  </div>
  <div>
  <div style={{ fontSize: 11, color: "#9AA2AD", fontWeight: 600, marginBottom: 4 }}>Package Type</div>
@@ -5440,9 +5671,10 @@ function CaseDetailReadOnly({ c, isAgentView, logDoc, actorName }) {
  </div>
  <div>
  <div style={{ fontSize: 11, color: "#9AA2AD", fontWeight: 600, marginBottom: 4 }}>Payment Status</div>
- <Badge color={pct >= 100 ? "#3C8C63" : pct >= 60 ? "#C89B3C" : pct > 0 ? "#D98C3D" : "#9AA2AD"}>
- {pct >= 100 ? "FULL PAYMENT" : pct > 0 ? `${pct}% PAID` : "NO PAYMENT"}
+ <Badge color={paymentBadgeColor(c, pct)}>
+ {importedPaymentStatus(c) || (pct >= 100 ? "FULL PAYMENT" : pct > 0 ? `${pct}% PAID` : "NO PAYMENT")}
  </Badge>
+ <ProdMainPaymentInfo c={c} />
  </div>
  </div>
  <div style={{ marginTop: 12 }}><Info label="Agent" value={agentDisplay(c)} /></div>
@@ -5656,6 +5888,7 @@ function CaseDetailReadOnly({ c, isAgentView, logDoc, actorName }) {
 
  {tab === "install" && (
  <>
+ <InstallationSourceInfo source={c.installationSource} />
  {c.payment.isLoanCase && !c.payment.loReceivedDate && (
  <div style={{ background: "#FBEAEA", border: "1px solid #E3A9A9", borderRadius: 10, padding: "10px 14px", display: "flex", alignItems: "center", gap: 8 }}>
  <span style={{ fontSize: 18 }}>⚠️</span>
@@ -7859,15 +8092,17 @@ function ItemPicker({ category, itemDirectory, model, onModelChange, onDescripti
  }
  return (
  <select
- value={matched ? matched.id : ""}
+ value={matched ? matched.id : model ? "__imported__" : ""}
  onChange={e => {
  const it = options.find(o => o.id === e.target.value);
+ if (e.target.value === "__imported__") return;
  if (it) { onModelChange(it.name); onDescriptionChange(it.description); if (onWattChange) onWattChange(it.watt || ""); }
  else { onModelChange(""); onDescriptionChange(""); if (onWattChange) onWattChange(""); }
  }}
  style={inputStyle}
  >
  <option value=""> Select</option>
+ {model && !matched && <option value="__imported__">{model}</option>}
  {options.map(it => <option key={it.id} value={it.id}>{it.name}{it.watt ? ` (${it.watt}W)` : ""}</option>)}
  </select>
  );
@@ -7890,6 +8125,7 @@ function AdminArea({ cases, deletedCases, restoreCase, view, setView, search, se
  <div>
  <CaseForm
  initial={view.editing}
+ isNew={view.isNew}
  onSave={saveCase}
  onCancel={() => setView({ screen: "list" })}
  onDelete={view.isNew ? null : () => {
