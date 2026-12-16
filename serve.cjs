@@ -141,6 +141,32 @@ const PROD_CASE_DETAIL_JOINS = `
     order by (a.linked_user_login = s.agent) desc nulls last,
       (a.bubble_id = s.agent) desc nulls last, a.id desc limit 1
   ) a on true `;
+
+// Keep structured SEDA locality fields on the imported address when the free-text
+// installation address contains only the street and taman lines.
+function prodAddressSql(baseParts) {
+  const base = `coalesce(${baseParts}, '')`;
+  const postcodeInBase = `position(trim(s.postcode) in ${base}) > 0`;
+  const cityInBase = `position(lower(trim(s.city)) in lower(${base})) > 0`;
+  return `concat_ws(E'\\n',
+    nullif(trim(${base}),''),
+    case
+      when (nullif(trim(s.postcode),'') is null or ${postcodeInBase})
+       and (nullif(trim(s.city),'') is null or ${cityInBase}) then null
+      when nullif(trim(s.postcode),'') is not null and not ${postcodeInBase}
+       and nullif(trim(s.city),'') is not null and not ${cityInBase}
+        then concat_ws(' ', trim(s.postcode), trim(s.city))
+      when nullif(trim(s.postcode),'') is not null and not ${postcodeInBase} then trim(s.postcode)
+      else trim(s.city)
+    end,
+    case
+      when nullif(trim(s.state),'') is not null
+       and position(lower(trim(s.state)) in lower(${base})) = 0 then trim(s.state)
+      else null
+    end
+  )`;
+}
+
 const PROD_CASE_FIELDS = [
   's.id::text as registration_id',
   "to_char(s.created_date at time zone 'Asia/Kuala_Lumpur', 'YYYY-MM-DD') as created_date",
@@ -150,7 +176,7 @@ const PROD_CASE_FIELDS = [
   "coalesce(nullif(s.applicant_email,''), c.email, '') as email",
   "coalesce(nullif(s.applicant_phone,''), c.phone, nullif(p.contact,''), p.whatsapp, '') as phone",
   "coalesce(nullif(s.applicant_tin,''), c.tin, '') as tin",
-  "coalesce(nullif(s.installation_address,''), nullif(s.installation_address_1,''), nullif(c.address,''), p.address, '') as address",
+  prodAddressSql("nullif(trim(s.installation_address),''), nullif(trim(s.installation_address_1),''), nullif(trim(s.installation_address_2),''), nullif(trim(c.address),''), nullif(trim(p.address),'')") + " as address",
   "coalesce(a.name,'') as agent_name, coalesce(a.agent_code,'') as agent_code",
   "coalesce(s.phase_type,'') as phase_type, coalesce(s.state,'') as state",
   "coalesce(i.invoice_number,'') as invoice_number"
@@ -210,7 +236,7 @@ async function handleProdMainCaseId(req, res) {
         (nullif(s.applicant_email,'') is null and nullif(c.email,'') is null
           and nullif(i.customer_email_snapshot,'') is null and matched.email is not null) as email_matched,
         coalesce(nullif(s.applicant_phone,''), nullif(c.phone,''), i.customer_phone_snapshot, '') as phone,
-        coalesce(nullif(s.installation_address,''), nullif(s.installation_address_1,''), nullif(c.address,''), i.customer_address_snapshot, '') as address,
+        ${prodAddressSql("nullif(trim(s.installation_address),''), nullif(trim(s.installation_address_1),''), nullif(trim(s.installation_address_2),''), nullif(trim(c.address),''), nullif(trim(i.customer_address_snapshot),'')")} as address,
         coalesce(nullif(s.applicant_ic,''), c.ic_number, '') as ic,
         coalesce(nullif(s.applicant_tin,''), c.tin, '') as tin,
         s.bubble_id as registration_id,
@@ -221,7 +247,8 @@ async function handleProdMainCaseId(req, res) {
         )) as package_description,
         pp.name as panel_model, pp.description as panel_description, pp.solar_output_rating as panel_watt,
         ip.name as inverter_model, ip.description as inverter_description,
-        s.phase_type, s.nem_type, s.state, s.city,
+        s.phase_type, nullif(trim(s.tnb_meter),'') is not null as has_meter_image,
+        s.nem_type, s.state, s.city,
         coalesce(extra.inverters, '[]'::jsonb) as extra_inverters,
         coalesce(discounts.entries, '[]'::jsonb) as discounts,
         battery.model as battery_model, battery.description as battery_description, battery.qty as battery_qty,
@@ -321,6 +348,49 @@ async function handleProdMainCaseId(req, res) {
   } catch (e) {
     console.error('prod_main case ID lookup failed:', e.message);
     sendJson(res, 502, { error: 'Could not read prod_main. Please try again.' });
+  }
+}
+
+// Proxy the SEDA TNB meter attachment through the staff-authenticated local API so the
+// browser OCR worker can read it without exposing the stored attachment URL or depending
+// on cross-origin image access.
+async function handleProdMainMeterImage(req, res) {
+  const cfg = prodMainConfig();
+  if (!cfg.token) return sendJson(res, 503, { error: 'prod_main is not configured.' });
+  let payload;
+  try { payload = await readJsonBody(req); } catch { return sendJson(res, 400, { error: 'Invalid JSON body' }); }
+  const number = String(payload.caseId || '').trim().toUpperCase().replace(/^(CASE-|INV-)/, '');
+  if (!/^[A-Z0-9]{4,30}$/.test(number)) return sendJson(res, 400, { error: 'Invalid case ID' });
+  try {
+    const out = await runSqlOnce(cfg, `
+      select s.tnb_meter as meter_image_url
+      from invoice i
+      left join seda_registration s on s.bubble_id = i.linked_seda_registration
+      where upper(i.invoice_number) = $1 and coalesce(i.is_deleted, false) = false
+      order by i.is_latest desc nulls last, i.id desc limit 1
+    `, ['INV-' + number]);
+    const rawUrl = (out.rows || [])[0]?.meter_image_url;
+    if (!rawUrl) return sendJson(res, 404, { error: 'No TNB meter image is attached to this SEDA record.' });
+    let imageUrl;
+    try { imageUrl = new URL(String(rawUrl)); } catch { return sendJson(res, 502, { error: 'The TNB meter image link is invalid.' }); }
+    if (imageUrl.protocol !== 'https:' ||
+        !(imageUrl.hostname.endsWith('.r2.dev') || imageUrl.hostname.endsWith('.r2.cloudflarestorage.com'))) {
+      return sendJson(res, 502, { error: 'The TNB meter image host is not supported.' });
+    }
+    const image = await fetch(imageUrl, { redirect: 'error' });
+    if (!image.ok) return sendJson(res, 502, { error: 'Could not retrieve the TNB meter image.' });
+    const mime = (image.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const declaredSize = Number(image.headers.get('content-length') || 0);
+    if (!mime.startsWith('image/') || (declaredSize && declaredSize > 15_000_000)) {
+      return sendJson(res, 415, { error: 'The TNB meter attachment is not a supported image.' });
+    }
+    const bytes = Buffer.from(await image.arrayBuffer());
+    if (bytes.length > 15_000_000) return sendJson(res, 413, { error: 'The TNB meter image is too large to read.' });
+    res.writeHead(200, { 'Content-Type': mime, 'Content-Length': bytes.length, 'Cache-Control': 'no-store' });
+    res.end(bytes);
+  } catch (e) {
+    console.error('prod_main TNB meter image lookup failed:', e.message);
+    sendJson(res, 502, { error: 'Could not read the TNB meter image.' });
   }
 }
 
@@ -676,6 +746,7 @@ function createServer({ entry }) {
     if (req.method === 'POST' && url === '/api/pg/delete') return requireStaff(req, res, handlePgDelete);
     if (req.method === 'POST' && url === '/api/prod-main/cases') return requireStaff(req, res, handleProdMainCases);
     if (req.method === 'POST' && url === '/api/prod-main/case-id') return requireStaff(req, res, handleProdMainCaseId);
+    if (req.method === 'POST' && url === '/api/prod-main/meter-image') return requireStaff(req, res, handleProdMainMeterImage);
     if (req.method === 'POST' && url === '/api/referral/get') return handleReferralGet(req, res);
     if (req.method === 'POST' && url === '/api/referral/submit') return handleReferralSubmit(req, res);
     if (req.method === 'GET' && url === '/api/version') return sendJson(res, 200, { version: appVersion() });

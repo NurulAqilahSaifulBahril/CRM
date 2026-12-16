@@ -10,6 +10,8 @@
 <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
 <!-- Babel standalone: transforms the JSX in the app script below, directly in the browser -->
 <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
+<!-- Browser OCR for reading the phase marked on a SEDA TNB meter image. -->
+<script src="https://unpkg.com/tesseract.js@5.1.1/dist/tesseract.min.js" crossorigin></script>
 
 </head>
 <body style="margin:0;">
@@ -497,12 +499,23 @@ function ProdMainPaymentInfo({ c }) {
    {source.balanceDue != null && " · Balance " + fmtMoney2(source.balanceDue)}
  </div>;
 }
+function phaseFromMeterText(text) {
+ const value = String(text || "").replace(/\s+/g, " ").trim();
+ if (/\b(?:single\s*phase|1\s*phase|1\s*ph|1p|1\s*wire)\b/i.test(value)) return "Single Phase";
+ if (/\b(?:three\s*phase|3\s*phase|3\s*ph|3p)\b/i.test(value)) return "Three Phase";
+ return "";
+}
 function importedPackage(row) {
  const result = {};
  const match = (values, value) => values.find(v => v.toUpperCase() === String(value || "").trim().toUpperCase());
  const name = String(row.package_name || "");
  const property = match(PROPERTY_TYPES.map(p => p.v), row.property_type);
- const phase = match(PHASE_TYPES, row.phase_type) || (name.toUpperCase().includes("[3P]") ? "Three Phase" : name.toUpperCase().includes("[1P]") ? "Single Phase" : "");
+ const phaseText = String(row.phase_type || "").trim();
+ const phase = row.has_meter_image ? "" :
+   (match(PHASE_TYPES, phaseText) ||
+    (/^1$|\b(?:single\s*phase|1\s*phase|1p)\b/i.test(phaseText) ? "Single Phase" :
+     /^3$|\b(?:three\s*phase|3\s*phase|3p)\b/i.test(phaseText) ? "Three Phase" : "") ||
+    (name.toUpperCase().includes("[3P]") ? "Three Phase" : name.toUpperCase().includes("[1P]") ? "Single Phase" : ""));
  const systemText = String(row.nem_type || "") + " " + name + " " + String(row.package_description || "");
  const system = SYSTEM_TYPES.find(v => new RegExp("(^|[^A-Z])" + v + "([^A-Z]|$)", "i").test(systemText));
  const region = match(MALAYSIA_STATES, row.state);
@@ -3982,60 +3995,28 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
          install: { ...prev.install, deliveryDate: prev.install.deliveryDate || data.installation?.installation_date || "" },
          delivery: { ...prev.delivery, deliveryDate: prev.delivery.deliveryDate || data.installation?.delivery_date || "" }
        }));
-       setCaseLookup("Loaded " + row.invoice_number + " from prod_main." +
-         (row.package_name ? " Package: " + row.package_name + "." : " No linked package found.") +
-         (payments.length ? " " + payments.length + " payment record(s) found. Review the Payment tab." : " No positive payment records found.") +
-         (data.installationUnavailable ? " Installation lookup unavailable." : data.installation ? " Installation data loaded from NUrul_DB." : " No matching installation job.") +
-         (row.email_matched ? " Email matched by customer name and phone. Please verify." : ""));
+       if (row.has_meter_image && window.Tesseract?.recognize) {
+         try {
+           const meterResponse = await fetch("/api/prod-main/meter-image", {
+             method: "POST", headers: { "Content-Type": "application/json" },
+             body: JSON.stringify({ caseId: number }), signal: controller.signal
+           });
+           if (!meterResponse.ok) throw new Error("Meter image lookup failed.");
+           const ocr = await window.Tesseract.recognize(await meterResponse.blob(), "eng");
+           if (controller.signal.aborted) return;
+           const meterPhase = phaseFromMeterText(ocr.data?.text);
+           if (meterPhase) setC(prev => prev.pkg.phaseType ? prev : {
+             ...prev, pkg: { ...prev.pkg, phaseType: meterPhase }
+           });
+         } catch (ocrError) {
+           if (!controller.signal.aborted) console.warn("Could not read phase from TNB meter image:", ocrError.message);
+         }
+       }
+       setCaseLookup("");
      } catch (e) { if (!controller.signal.aborted) setCaseLookup(e.message); }
    }, 500);
    return () => { clearTimeout(timer); controller.abort(); };
  }, [c.caseNumber, isNew]);
- const [prodSearch, setProdSearch] = useState("");
- const [prodRows, setProdRows] = useState([]);
- const [prodStatus, setProdStatus] = useState("");
- const [prodBusy, setProdBusy] = useState(false);
- const requestProd = async (body) => {
-   const response = await fetch("/api/prod-main/cases", {
-     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
-   });
-   const data = await response.json();
-   if (!response.ok) throw new Error(data.error || "Could not read prod_main.");
-   return data.rows || [];
- };
- const searchProd = async () => {
-   if (prodSearch.trim().length < 2 || prodBusy) return;
-   setProdBusy(true); setProdRows([]); setProdStatus("Searching...");
-   try {
-     const rows = await requestProd({ search: prodSearch.trim() });
-     setProdRows(rows); setProdStatus(rows.length ? "Select a registration to fill the form." : "No matching registrations.");
-   } catch (e) { setProdStatus(e.message); }
-   finally { setProdBusy(false); }
- };
- const importProd = async (id) => {
-   if (prodBusy) return;
-   setProdBusy(true);
-   try {
-     const [row] = await requestProd({ id });
-     if (!row) throw new Error("Registration not found.");
-     if ((c.customerName || c.ic || c.customerEmail || c.customerPhone || c.installAddress || c.tin || c.agentName || c.createdAt) &&
-         !window.confirm("Replace the matching form fields with values from this registration?")) return;
-     setC(prev => ({
-       ...prev, prodMainRegistrationId: row.registration_id,
-       createdAt: row.issue_date || row.created_date || prev.createdAt,
-       customerName: row.customer_name || "", ic: row.ic || "", customerEmail: row.email || "",
-       customerPhone: row.phone || "", tin: row.tin || "", installAddress: row.address || "",
-       agentName: row.agent_name || "", agentCode: row.agent_code || "",
-       pkg: { ...prev.pkg, phaseType: PHASE_TYPES.find(p => p.toLowerCase() === (row.phase_type || "").toLowerCase()) || prev.pkg.phaseType }
-     }));
-     setProdRows([]); setProdStatus(
-       "Registration loaded." + (row.invoice_number ? " Linked invoice: " + row.invoice_number + "." : "") +
-       (!row.agent_name ? " No linked agent was found; select the agent manually." : "") +
-       " Review the fields and enter the Case ID before saving."
-     );
-   } catch (e) { setProdStatus(e.message); }
-   finally { setProdBusy(false); }
- };
  // After Save, the parent hands back the just-saved case (with the new edit-history entry
  // attached) as a fresh `initial` — but this form's own state was only seeded from `initial`
  // once, on mount, so without this it silently missed every entry created by its own Save
@@ -4379,19 +4360,6 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  <button onClick={handleSave} style={btnPrimary}><Save size={14} /> Save Case</button>
  </div>
  </div>
- {isNew && <div style={{ background: "#F0F6FB", border: "1px solid #CFE2F0", borderRadius: 10, padding: 12 }}>
-   <div style={{ fontWeight: 700, marginBottom: 6 }}>Import from prod_main</div>
-   <form onSubmit={e => { e.preventDefault(); searchProd(); }} style={{ display: "flex", gap: 8 }}>
-     <TextInput value={prodSearch} onChange={e => setProdSearch(e.target.value)} placeholder="Customer name or registration ID" />
-     <button type="submit" disabled={prodBusy || prodSearch.trim().length < 2} style={btnGhost}>Search</button>
-   </form>
-   {prodStatus && <div role="status" style={{ fontSize: 12, marginTop: 6 }}>{prodStatus}</div>}
-   {prodRows.map(row => <button key={row.registration_id} type="button" disabled={prodBusy}
-     onClick={() => importProd(row.registration_id)}
-     style={{ ...btnGhost, display: "flex", width: "100%", marginTop: 5, textAlign: "left" }}>
-     {row.customer_name || "Unnamed"} · Registration {row.registration_id} · {fmtDate(row.created_date)}
-   </button>)}
- </div>}
  <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
  <HeaderCard title="GENERAL INFORMATION">
  <div style={{ background: "#F0F6FB", border: "1px solid #CFE2F0", borderRadius: 10, padding: "10px 12px", marginBottom: 12 }}>
@@ -4501,7 +4469,7 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  </Field>
  </div>
  <Field label="Installation Address">
- <TextArea value={c.installAddress} onChange={e => set("installAddress", e.target.value)} placeholder="Full installation address" style={{ padding: "5px 7px", fontSize: 12, minHeight: 48 }} />
+ <TextArea value={c.installAddress} onChange={e => set("installAddress", e.target.value)} placeholder="Full installation address" rows={4} style={{ padding: "5px 7px", fontSize: 12, minHeight: 96 }} />
  </Field>
  </HeaderCard>
  </div>
@@ -4603,7 +4571,7 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  {c.pkg.packageType === "Solar Package" && (
  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12 }}>
  <Field label="Panel Size (W)">
- <ItemPicker category="Panel" itemDirectory={itemDirectory} model={c.pkg.panelModel}
+ <ItemPicker category="Panel" itemDirectory={itemDirectory} model={c.pkg.panelModel} wattValue={c.pkg.panelSizeW}
  onModelChange={v => set("pkg.panelModel", v)} onDescriptionChange={v => set("pkg.panelDescription", v)}
  onWattChange={v => set("pkg.panelSizeW", v)} />
  </Field>
@@ -8083,9 +8051,12 @@ function AgentPicker({ agentDirectory, agentName, onPick, invalid }) {
  );
 }
 
-function ItemPicker({ category, itemDirectory, model, onModelChange, onDescriptionChange, onWattChange, placeholder }) {
+function ItemPicker({ category, itemDirectory, model, wattValue, onModelChange, onDescriptionChange, onWattChange, placeholder }) {
  const options = sortItemsByCapacity((itemDirectory || []).filter(it => it.category === category));
  const matched = options.find(it => it.name === model);
+ const optionLabel = (it) => category === "Panel" && it.watt
+   ? `${it.watt} (${it.watt}W)`
+   : `${it.name}${it.watt ? ` (${it.watt}W)` : ""}`;
  if (options.length === 0) {
  // Nothing registered yet for this category — fall back to manual typing so Admin isn't blocked.
  return <TextInput value={model} onChange={e => onModelChange(e.target.value)} placeholder={placeholder || "No items yet"} />;
@@ -8102,8 +8073,8 @@ function ItemPicker({ category, itemDirectory, model, onModelChange, onDescripti
  style={inputStyle}
  >
  <option value=""> Select</option>
- {model && !matched && <option value="__imported__">{model}</option>}
- {options.map(it => <option key={it.id} value={it.id}>{it.name}{it.watt ? ` (${it.watt}W)` : ""}</option>)}
+ {model && !matched && <option value="__imported__">{category === "Panel" && wattValue ? `${wattValue} (${wattValue}W)` : model}</option>}
+ {options.map(it => <option key={it.id} value={it.id}>{optionLabel(it)}</option>)}
  </select>
  );
 }
