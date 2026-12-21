@@ -208,6 +208,8 @@ function skipsSedaTnb(c) {
 }
 function skipsSeda(c) { return skipsSedaTnb(c) || c.pkg.systemType === "SELCO"; }
 const isSelcoOrOffGrid = c => c.pkg.packageType === "Solar Package" && (c.pkg.systemType === "SELCO" || c.pkg.systemType === "OFF GRID");
+// Why the 2nd payment is late (Payment tab) - printed on the "Pending 2nd Payment" report.
+const SECOND_PAY_REASONS = ["Customer says will pay later", "Waiting for bank loan / LO", "Waiting for EPP approval", "Customer cash flow problem", "Waiting for agent to follow up", "Customer unhappy / dispute", "Waiting for installation first", "Other"];
 const PACKAGE_TYPE_COLORS = {
  "Solar Package": "#C89B3C",
  "EV Charger Package": "#3C8C63",
@@ -394,7 +396,7 @@ function emptyCase() {
  confirmGoodsSchedule: "",
  },
  payment: { records: [], note: "", salesApprovalDate: "", salesApprovalBy: "",
- refund: { hasRefund: false, reason: "", amount: "", date: "", payeeName: "", bankAccount: "", bankName: "", relationship: "" }, isLoanCase: false, loReceivedDate: "", loanBank: "", loanApprovedAmount: "", loanRefNo: "",
+ refund: { hasRefund: false, reason: "", amount: "", date: "", payeeName: "", bankAccount: "", bankName: "", relationship: "" }, secondPayReason: "", secondPayNote: "", secondPayExpected: "", isLoanCase: false, loReceivedDate: "", loanBank: "", loanApprovedAmount: "", loanRefNo: "",
  // Management can green-light an install before the usual 60% is collected. It bypasses a
  // payment control, so who approved it and why is recorded alongside the flag itself.
  installOverride: false, overrideApprovedBy: "", overrideDate: "", overrideReason: "" },
@@ -1695,6 +1697,70 @@ function buildPendingSedaApprovalReportDoc(cases) {
  ${styledTable(["Customer", "Agent", "Property Type", "Submit Date", "Waiting", "System Type", "Price"], rows || trHtml(["No cases pending","","","","","",""]))}
  <div style="margin-top:14px;font-size:13px;">Total: ${list.length}</div>`;
  return { title: `Pending SEDA Approval ${fmtDate(today)}`, html };
+}
+
+// SEDA approved (SELCO: TNB submitted; OFF GRID: from the deposit) but the 2nd payment has not come in. Per the quotation payment term, the 2nd payment
+// is due "upon SEDA approval": 75% of the price for deposits from 01/07/2026 (so 5% + 75% = 80% paid),
+// 60% before that (5% + 60% = 65% paid). The case stays here until the paid amount reaches that target.
+function buildPendingSecondPaymentReportDoc(cases) {
+ const today = todayISO();
+ const daysBetween = (a, b) => Math.floor((Date.parse(b) - Date.parse(a)) / 86400000);
+ const list = [];
+ cases.forEach(c => {
+ if (c.pkg.packageType !== "Solar Package" || c.pkg.caseType === "Top Up" || (c.cancellation && c.cancellation.isCancelled)) return;
+ // What starts the 2nd-payment clock: NEM/ATAP = SEDA approval, SELCO (no SEDA) = TNB submission, OFF GRID (no SEDA/TNB) = the deposit.
+ const mile = c.pkg.systemType === "OFF GRID" ? { label: "Deposit", date: firstPaymentDate(c) }
+ : c.pkg.systemType === "SELCO" ? { label: "TNB Submitted", date: c.tnb.applyDate }
+ : { label: "SEDA Approved", date: c.seda.approvalDate };
+ if (!mile.date) return;
+ const price = Number(c.pkg.sellingPrice) || 0;
+ if (!price) return;
+ const dep = firstPaymentDate(c) || c.createdAt;
+ const targetPct = (!dep || dep >= "2026-07-01") ? 80 : 65;
+ const target = price * targetPct / 100;
+ const paid = paymentTotal(c);
+ if (paid >= target - 1) return; // 2nd payment already in
+ list.push({ c, mile, price, paid, targetPct, due: target - paid, days: daysBetween(mile.date, today) });
+ });
+ list.sort((a, b) => a.mile.date.localeCompare(b.mile.date));
+ // One block per Agent (A-Z); inside each block the oldest case first. No date range on purpose:
+ // every case still waiting is listed, however old, so the report is always the up-to-date full list.
+ const rowOf = (x) => {
+ const c = x.c;
+ const stage = installComplete(c) ? "Installed" : (c.install.deliveryDate || installApplicableItems(c).some(k => c.install[k].date)) ? "Installing" : "-";
+ const remark = [c.payment.isLoanCase ? (c.payment.loReceivedDate ? "Loan - LO received" : "Loan - LO not received yet") : "", stage === "Installed" ? "<b>Already installed</b>" : stage === "Installing" ? "Installing" : ""].filter(Boolean).join("<br/>") || "-";
+ // Reason the 2nd payment is late (Payment tab) + the date the customer promised.
+ const exp = c.payment.secondPayExpected;
+ const reasonTxt = [c.payment.secondPayReason ? `<b>${c.payment.secondPayReason}</b>` : "", c.payment.secondPayNote || "",
+ exp ? `<span style="${exp < today ? "color:#C62828;font-weight:bold;" : "color:#666;"}">Promised ${fmtDate(exp)}${exp < today ? " (overdue)" : ""}</span>` : ""].filter(Boolean).join("<br/>")
+ || `<span style="color:#C62828;">No reason recorded</span>`;
+ // Install date: shown once work has started (first Panel/Inverter date); the finish date too when fully installed.
+ const first = installFirstDate(c), last = lastInstallDate(c);
+ const instTxt = first ? `${fmtDate(first)}${stage === "Installed" && last && last !== first ? `<br/><span style="color:#666;">done ${fmtDate(last)}</span>` : ""}` : (c.install.deliveryDate ? `<span style="color:#666;">planned ${fmtDate(c.install.deliveryDate)}</span>` : "-");
+ return trHtml([c.customerName || "-", `${c.pkg.propertyType || "-"}<br/><b style="color:#C62828;">${c.pkg.systemType || "-"}</b>`, `${fmtDate(x.mile.date)}<br/><span style="color:#666;">${x.mile.label}</span>`, `${x.days} days`,
+ fmtMoney(x.price), fmtMoney(x.paid), `${paymentPercent(c)}% / ${x.targetPct}%`, `<b>${fmtMoney(x.due)}</b>`, reasonTxt, instTxt, remark],
+ x.days >= 30 ? "background:#FBEAEA;color:#8B3A3A;" : x.days >= 14 ? "background:#FFF6E8;color:#8A6416;" : "");
+ };
+ const HEADS = ["Customer", "Property / System", "Since", "Waiting", "Package Price", "Paid So Far", "Paid % / Target", "2nd Payment Due", "Reason Not Paid / Follow-up", "Install Date", "Remark"];
+ const byAgent = {};
+ list.forEach(x => { const a = agentDisplay(x.c) || "(No Agent)"; (byAgent[a] || (byAgent[a] = [])).push(x); });
+ const agents = Object.keys(byAgent).sort((a, b) => a.localeCompare(b));
+ const blocks = agents.map(a => {
+ const items = byAgent[a]; // already oldest first (list is sorted)
+ const due = items.reduce((t, x) => t + x.due, 0);
+ return `<div style="margin-top:16px;page-break-inside:auto;">
+ <div style="padding:7px 10px;background:#2C5F8A;color:#fff;font-weight:bold;font-size:13px;">${a} &nbsp;—&nbsp; ${items.length} case${items.length === 1 ? "" : "s"} &nbsp;|&nbsp; 2nd payment due ${fmtMoney(due)}</div>
+ ${styledTable(HEADS, items.map(rowOf).join(""))}</div>`;
+ }).join("");
+ const agentRows = agents.map(a => trHtml([a, byAgent[a].length, fmtMoney(byAgent[a].reduce((t, x) => t + x.due, 0))])).join("");
+ const totalDue = list.reduce((t, x) => t + x.due, 0);
+ const html = `${landscapeStyle()}<div class="eternalgy-wide">${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">Pending 2nd Payment (SEDA Approved / TNB Submitted) &nbsp;—&nbsp; ${fmtDate(today)}</h1>
+ <div style="font-size:11px;color:#666;margin-bottom:8px;">*Every case still waiting for the 2nd payment, whatever its age (no date filter). Grouped by Agent; oldest first inside each Agent. Waiting is counted from SEDA Approved (NEM / ATAP), TNB Submitted (SELCO) or the Deposit (OFF GRID). Target paid = 80% of the price (65% for deposits before 01/07/2026). 30+ days in red, 14+ days in orange. Cancelled cases are not listed.</div>
+ ${blocks || `<div style="padding:14px 0;color:#999;">No cases waiting for 2nd payment.</div>`}
+ <div style="margin-top:16px;font-size:13px;">Total cases: <b>${list.length}</b> &nbsp;|&nbsp; Total 2nd payment due: <b>${fmtMoney(totalDue)}</b></div>
+ <div style="font-weight:bold;font-size:13px;margin-top:16px;color:#0B2A4A;">SUMMARY BY AGENT</div>
+ ${styledTable(["Agent", "Cases", "2nd Payment Due"], agentRows || trHtml(["-", "", ""]))}</div>`;
+ return { title: `SEDA Approved Pending 2nd Payment ${fmtDate(today)}`, html };
 }
 
 // TNB applied but the Welcome Letter hasn't arrived — the system can't be energised until it does,
@@ -4871,6 +4937,25 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  </span>
  </div>
 
+ {c.pkg.packageType === "Solar Package" && (
+ <div style={{ background: "#FFF6E8", border: "1px solid #F0D9B5", borderRadius: 8, padding: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+ <div style={{ fontSize: 12, fontWeight: 700, color: "#8A6416" }}>2ND PAYMENT FOLLOW-UP — why is it not paid yet?</div>
+ <div style={{ display: "grid", gridTemplateColumns: "230px 1fr 150px", gap: 7 }}>
+ <Field label="Reason">
+ <Select value={c.payment.secondPayReason || ""} onChange={e => set("payment.secondPayReason", e.target.value)}
+ options={[{ value: "", label: "- select -" }, ...SECOND_PAY_REASONS]} style={{ padding: "5px 7px", fontSize: 12 }} />
+ </Field>
+ <Field label="Details / what the customer said">
+ <TextInput value={c.payment.secondPayNote || ""} onChange={e => set("payment.secondPayNote", e.target.value)} placeholder="e.g. Bank said LO ready next week / customer promised pay after CNY" style={{ padding: "5px 7px", fontSize: 12 }} />
+ </Field>
+ <Field label="Promised pay date">
+ <DateInputDMY value={c.payment.secondPayExpected || ""} onChange={e => set("payment.secondPayExpected", e.target.value)} style={{ padding: "5px 7px", fontSize: 12 }} />
+ </Field>
+ </div>
+ <div style={{ fontSize: 11, color: "#9AA2AD" }}>Shown on the "SEDA Approved - Pending 2nd Payment" report (Deposit / Payment Progress).</div>
+ </div>
+ )}
+
  <div style={{ background: "#F0F6FB", border: "1px solid #CFE2F0", borderRadius: 8, padding: 8, display: "flex", flexDirection: "column", gap: 6 }}>
  <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, fontWeight: 600, color: "#2C5F8A", cursor: "pointer" }}>
  <input type="checkbox" checked={c.payment.isLoanCase} onChange={e => set("payment.isLoanCase", e.target.checked)} />
@@ -6194,6 +6279,7 @@ function Dashboard({ cases, itemDirectory, docLogs, agentDirectory, deliveryOrde
  <ReportBtn onClick={() => printReport(buildDepositReportDoc(rangeStart, rangeEnd, reportCases))}>Deposit Report</ReportBtn>
  <ReportBtn onClick={() => printReport(buildPaymentThresholdReportDoc(100, rangeStart, rangeEnd, reportCases))}> Full Payment</ReportBtn>
  <ReportBtn onClick={() => printReport(buildReferralReportDoc(rangeStart, rangeEnd, reportCases))}>Referral Report</ReportBtn>
+ <ReportBtn onClick={() => printReport(buildPendingSecondPaymentReportDoc(reportCases))}>SEDA Approved - Pending 2nd Payment</ReportBtn>
  <ReportBtn onClick={() => printReport(buildPendingLoReportDoc(reportCases))}>Pending Letter of Offer</ReportBtn>
  </ReportGroup>
  <ReportGroup label="SEDA" color={DEPT.seda.color}>
