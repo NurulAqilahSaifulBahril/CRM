@@ -171,11 +171,17 @@ const PROPERTY_TYPES = [
 const SYSTEM_TYPES = ["NEM", "ATAP", "SELCO", "OFF GRID"];
 const BANK_OPTIONS = ["MBB", "PBB", "HLB", "AMBANK", "CIMB", "UOB", "OCBC", "OTHER"];
 const PAYMENT_MODE_OPTIONS = ["IBG", "CREDIT CARD", "EPP", "CASH DEPOSIT", "CHEQUE", "OTHER"];
-const ISSUE_TYPES = ["Roof Leak", "Power Trip", "Inverter Fault", "Panel Performance Drop", "Other"];
-const ISSUE_TYPE_EN = { "Roof Leak": "Roof Leak", "Power Trip": "Power Trip", "Inverter Fault": "Inverter Fault", "Panel Performance Drop": "Panel Performance Drop", "Other": "Other" };
+const ISSUE_TYPES = ["Roof Leak", "Power Trip", "Inverter Fault", "Generation", "Wiring", "Panel Performance Drop", "Other"];
+const ISSUE_TYPE_EN = { "Roof Leak": "Roof Leak", "Power Trip": "Power Trip", "Inverter Fault": "Inverter Fault", "Generation": "Low Generation", "Wiring": "Wiring", "Panel Performance Drop": "Panel Performance Drop", "Other": "Other" };
 // "Other" on its own tells a report reader nothing, so the typed description is shown instead.
 const issueLabel = (r) => r.issueType === "Other" ? `Other: ${r.issueOther || "NOT SPECIFIED"}` : (r.issueType || "-");
-const ISSUE_TYPE_OPTIONS = ISSUE_TYPES.map(v => ({ value: v, label: `${v} ${ISSUE_TYPE_EN[v]}` }));
+// Visit History as report text: dates and staff notes in chronological order.
+const omVisitsHtml = (r) => {
+ const vs = (r.visits || []).filter(v => v.date || v.note || v.staff).slice().sort((a, b) => (a.date || "").localeCompare(b.date || ""));
+ if (!vs.length) return "";
+ return `<b>Visits (${vs.length}):</b><br/>` + vs.map((v, i) => `${i + 1}) ${v.date ? fmtDate(v.date) : "-"}${v.staff ? ` ${v.staff}` : ""}${v.note ? ` - ${v.note}` : ""}`).join("<br/>");
+};
+const ISSUE_TYPE_OPTIONS = ISSUE_TYPES.map(v => ({ value: v, label: v === "Generation" ? "Generation (low output)" : v }));
 const DEFAULT_DO_ITEMS = [
  "Solar Panel", "Inverter", "Tile Hook", "Tile Hook (Landscape)",
  "L-Bracket (Bolt & Nut)", "Klip-Lok", "L-Bracket (c/w screw)", "Standing Seam Base Grip",
@@ -1913,18 +1919,49 @@ function buildOMReportDoc(cases) {
  });
  const today = todayISO();
  const daysBetween = (a, b) => Math.floor((new Date(b) - new Date(a)) / 86400000);
- rows.sort((a, b) => (a.r.reportDate || "").localeCompare(b.r.reportDate || ""));
- const tableRows = rows.map(({ c, r }) => {
+ rows.sort((a, b) => (b.r.urgent ? 1 : 0) - (a.r.urgent ? 1 : 0) || (a.r.reportDate || "").localeCompare(b.r.reportDate || ""));
+ const urgentOpen = rows.filter(x => x.r.urgent);
+ const urgentNotNotified = urgentOpen.filter(x => !(x.r.notifiedLog || []).length).length;
+ // One section per issue type so e.g. all PANEL jobs are read together. Oldest first inside each.
+ const SECTIONS = [
+ { key: "Roof Leak", title: "ROOF LEAK", color: "#2C5F8A" },
+ { key: "Power Trip", title: "POWER TRIP", color: "#B8860B" },
+ { key: "Inverter Fault", title: "INVERTER FAULT", color: "#C24141" },
+ { key: "Generation", title: "GENERATION (low output)", color: "#3C8C63" },
+ { key: "Wiring", title: "WIRING", color: "#0E7C86" },
+ { key: "Panel Performance Drop", title: "PANEL", color: "#6B4E9E" },
+ { key: "Other", title: "OTHER", color: "#6B7686" },
+ ];
+ const known = SECTIONS.map(x => x.key);
+ const HEADS = ["Customer / Contact / Address", "Agent", "System / Inverter", "Issue", "Reported / Scheduled", "Waiting", "Person in Charge", "Action Taken", "Admin Notes"];
+ const rowHtml = ({ c, r }) => {
  const days = r.reportDate ? daysBetween(r.reportDate, today) : 0;
- return trHtml(
- [c.customerName || "-", agentDisplay(c), `<b>${issueLabel(r)}</b>${r.issueDetail ? `<br/><span style="color:#666;">${r.issueDetail}</span>` : ""}`, fmtDate(r.reportDate), r.scheduledDate ? fmtDate(r.scheduledDate) : "Pending", `${days} days`],
- days >= 7 ? "background:#FBEAEA;color:#8B3A3A;" : days >= 3 ? "background:#FFF6E8;color:#8A6416;" : ""
- );
+ const inv = inverterSpecText(c);
+ return trHtml([
+ `<b>${c.customerName || "-"}</b><br/>Tel: ${c.customerPhone || "-"}<br/><span style="color:#444;">${c.installAddress || "-"}</span>`,
+ agentDisplay(c) || "-",
+ `<b style="color:#C62828;">${c.pkg.systemType || "-"}</b><br/>${inv || "-"}`,
+ `${r.urgent ? `<b style="color:#C62828;">URGENT</b>${(r.notifiedLog || []).length ? ` <span style="color:#3C8C63;font-size:10px;">(notified ${fmtDate(r.notifiedLog[r.notifiedLog.length - 1].slice(0, 10))} ${r.notifiedLog[r.notifiedLog.length - 1].slice(11)})</span>` : ` <span style="color:#C62828;font-size:10px;">(NOT notified)</span>`}<br/>` : ""}${r.issueType === "Other" ? `<b>${r.issueOther || "NOT SPECIFIED"}</b>` : ""}${r.issueDetail ? `${r.issueType === "Other" ? "<br/>" : ""}<span style="color:#444;">${r.issueDetail}</span>` : (r.issueType === "Other" ? "" : "-")}`,
+ `${r.reportDate ? fmtDate(r.reportDate) : "-"}<br/>${r.scheduledDate ? `Sched ${fmtDate(r.scheduledDate)}` : "<b>Not scheduled</b>"}`,
+ `${days} days`,
+ r.handledBy || "-",
+ [omVisitsHtml(r), r.actionTaken || ""].filter(Boolean).join("<br/>") || "<span style=\"color:#C62828;\">Nothing recorded</span>",
+ (c.om.note || "").trim() || "-",
+ ], days >= 7 ? "background:#FBEAEA;color:#8B3A3A;" : days >= 3 ? "background:#FFF6E8;color:#8A6416;" : "");
+ };
+ const blocks = SECTIONS.map(sec => {
+ const items = rows.filter(x => sec.key === "Other" ? !known.filter(k => k !== "Other").includes(x.r.issueType) : x.r.issueType === sec.key);
+ if (!items.length) return "";
+ return `<div style="margin-top:16px;padding:7px 10px;background:${sec.color};color:#fff;font-weight:bold;font-size:13px;">${sec.title} &nbsp;—&nbsp; ${items.length} record${items.length === 1 ? "" : "s"}</div>
+ ${styledTable(HEADS, items.map(rowHtml).join(""))}`;
  }).join("");
- const html = `${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">O&M Report &nbsp;—&nbsp; ${fmtDate(today)}</h1>
- <div style="font-size:11px;color:#666;margin-bottom:8px;">* —— 7 highlight3 <br/>*Shows every unresolved O&M record regardless of date, so nothing slips through. Oldest first; 7+ days in red, 3+ days in orange.</div>
- ${styledTable(["Customer", "Agent", "Issue", "Reported", "Scheduled", "Waiting"], tableRows || trHtml(["No unresolved records","","","","",""]))}
- <div style="margin-top:14px;font-size:13px;"> Unresolved Records${rows.length}</div>`;
+ const countRows = SECTIONS.map(sec => trHtml([sec.title, rows.filter(x => sec.key === "Other" ? !known.filter(k => k !== "Other").includes(x.r.issueType) : x.r.issueType === sec.key).length])).join("");
+ const html = `${landscapeStyle()}<div class="eternalgy-wide">${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">O&M Report &nbsp;—&nbsp; ${fmtDate(today)}</h1>
+ <div style="font-size:11px;color:#666;margin-bottom:8px;">*Every unresolved O&M record, whatever its date, grouped by issue type; oldest first inside each group. Waiting 7+ days in red, 3+ days in orange. Admin Notes = the note written on the case's O&M tab. Action Taken / Person in Charge are filled in on each O&M record. URGENT records are listed first in their group.</div>
+ ${urgentOpen.length ? `<div style="border:2px solid #C62828;color:#C62828;padding:6px 10px;font-weight:bold;font-size:12.5px;margin-bottom:6px;">URGENT unresolved: ${urgentOpen.length}${urgentNotNotified ? ` &nbsp;|&nbsp; NOT notified yet: ${urgentNotNotified}` : " (all notified)"}</div>` : ""}
+ ${blocks || `<div style="padding:14px 0;color:#999;">No unresolved records.</div>`}
+ <div style="font-weight:bold;font-size:13px;margin-top:18px;color:#0B2A4A;">SUMMARY</div>
+ ${styledTable(["Issue Type", "Unresolved Records"], countRows + trHtml(["<b>TOTAL</b>", `<b>${rows.length}</b>`], "background:#E8EEF5;"))}</div>`;
  return { title: `O&M Report ${fmtDate(today)}`, html };
 }
 
@@ -3222,6 +3259,8 @@ const WAREHOUSE_MANAGER_NAME = "WEI HAO";
 // A fixed line the company already uses to talk to customers — Agents don't message customers
 // directly on their own WhatsApp, everything routes through this number or the Agent's own.
 const CUSTOMER_SERVICE_PHONE = "018-3500422";
+// Person who must be told at once about an URGENT O&M record so he can send staff out.
+const OM_URGENT_PHONE = "014-7049860";
 // wa.me links need digits-only, country-code-first (Malaysia = 60, dropping the leading 0).
 function normalizePhoneForWhatsApp(phone) {
  if (!phone) return "";
@@ -4216,9 +4255,24 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  entries: prev.referral.entries.map(e => e.id === id ? { ...e, locked: !e.locked } : e) } }));
 
  const addOM = () => setC(prev => ({ ...prev, om: { ...prev.om,
- records: [...prev.om.records, { id: uid(), reportDate: todayISO(), issueType: ISSUE_TYPES[0], issueOther: "", issueDetail: "", scheduledDate: "", resolvedDate: "" }] } }));
+ records: [...prev.om.records, { id: uid(), reportDate: todayISO(), issueType: ISSUE_TYPES[0], issueOther: "", issueDetail: "", scheduledDate: "", resolvedDate: "", handledBy: "", actionTaken: "", urgent: false, notifiedLog: [], visits: [] }] } }));
+ // URGENT: opens WhatsApp to the O&M person with the case details ready to send, and logs the time here
+ // (the log is saved with the case, so the report shows "Notified ..."). WhatsApp still needs a tap on Send.
+ const notifyUrgentOM = (r) => {
+ const text = [`*URGENT O&M - Eternalgy*`, `Customer: ${c.customerName || "-"}`, `Contact: ${c.customerPhone || "-"}`, `Address: ${c.installAddress || "-"}`,
+ `System: ${c.pkg.systemType || "-"} | Inverter: ${inverterSpecText(c) || "-"}`, `Issue: ${issueLabel(r)}${r.issueDetail ? ` - ${r.issueDetail}` : ""}`,
+ `Reported: ${r.reportDate ? fmtDate(r.reportDate) : "-"}`, `Please arrange staff to handle this immediately and reply once assigned.`].join("\n");
+ openWhatsApp(OM_URGENT_PHONE, text);
+ const stamp = new Date(); const pad = (n) => String(n).padStart(2, "0");
+ const at = `${stamp.getFullYear()}-${pad(stamp.getMonth() + 1)}-${pad(stamp.getDate())} ${pad(stamp.getHours())}:${pad(stamp.getMinutes())}`;
+ updateOM(r.id, "notifiedLog", [...(r.notifiedLog || []), at]);
+ };
  const updateOM = (id, field, value) => setC(prev => ({ ...prev, om: { ...prev.om,
  records: prev.om.records.map(r => r.id === id ? { ...r, [field]: value } : r) } }));
+ // Visit History of one O&M record: every time staff went to site (date, who, what was done).
+ const addOMVisit = (rid) => setC(prev => ({ ...prev, om: { ...prev.om, records: prev.om.records.map(r => r.id === rid ? { ...r, visits: [...(r.visits || []), { id: uid(), date: todayISO(), staff: r.handledBy || "", note: "" }] } : r) } }));
+ const updateOMVisit = (rid, vid, field, value) => setC(prev => ({ ...prev, om: { ...prev.om, records: prev.om.records.map(r => r.id === rid ? { ...r, visits: (r.visits || []).map(v => v.id === vid ? { ...v, [field]: value } : v) } : r) } }));
+ const removeOMVisit = (rid, vid) => setC(prev => ({ ...prev, om: { ...prev.om, records: prev.om.records.map(r => r.id === rid ? { ...r, visits: (r.visits || []).filter(v => v.id !== vid) } : r) } }));
  const removeOM = (id) => setC(prev => ({ ...prev, om: { ...prev.om,
  records: prev.om.records.filter(r => r.id !== id) } }));
 
@@ -5469,6 +5523,35 @@ function CaseForm({ initial, onSave, onCancel, onDelete, agentDirectory, itemDir
  </Field>
  )}
  <Field label="Issue Detail"><TextInput value={r.issueDetail} onChange={e => updateOM(r.id, "issueDetail", e.target.value)} placeholder="Describe the issue" /></Field>
+ <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", background: r.urgent ? "#FBEAEA" : "#FAF8F2", border: `1px solid ${r.urgent ? "#E3A0A0" : "#F0ECE1"}`, borderRadius: 8, padding: "6px 10px" }}>
+ <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 700, color: r.urgent ? "#C24141" : "#6B7686", cursor: "pointer" }}>
+ <input type="checkbox" checked={!!r.urgent} onChange={e => updateOM(r.id, "urgent", e.target.checked)} /> URGENT
+ </label>
+ {r.urgent && !r.resolvedDate && (
+ <button onClick={() => notifyUrgentOM(r)} style={{ ...btnGhost, borderColor: "#C24141", color: "#C24141", fontWeight: 700 }}>
+ Notify {OM_URGENT_PHONE} (WhatsApp)
+ </button>
+ )}
+ {r.urgent && (r.notifiedLog || []).length > 0 && <span style={{ fontSize: 11.5, color: "#3C8C63" }}>Notified: {(r.notifiedLog || []).map(t => `${fmtDate(t.slice(0, 10))} ${t.slice(11)}`).join(", ")} (save the case to keep this)</span>}
+ {r.urgent && !(r.notifiedLog || []).length && !r.resolvedDate && <span style={{ fontSize: 11.5, color: "#C24141" }}>Not notified yet — tap the button, then press Send in WhatsApp</span>}
+ </div>
+ <div style={{ display: "grid", gridTemplateColumns: "200px 1fr", gap: 8 }}>
+ <Field label="Person in Charge"><TextInput value={r.handledBy || ""} onChange={e => updateOM(r.id, "handledBy", e.target.value)} placeholder="Technician / staff name" /></Field>
+ <Field label="Action Taken (what was done)"><TextInput value={r.actionTaken || ""} onChange={e => updateOM(r.id, "actionTaken", e.target.value)} placeholder="e.g. Site visit 20/12, replaced fuse, waiting for inverter part" /></Field>
+ </div>
+ <div style={{ background: "#F7F9FC", border: "1px solid #E3EAF3", borderRadius: 8, padding: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+ <div style={{ fontSize: 10.5, fontWeight: 700, color: "#9AA2AD", letterSpacing: 0.3 }}>VISIT HISTORY ({(r.visits || []).length}) — every site visit, even if not fixed yet</div>
+ {(r.visits || []).map((v, vi) => (
+ <div key={v.id} style={{ display: "grid", gridTemplateColumns: "22px 130px 1fr 2fr 28px", gap: 6, alignItems: "center" }}>
+ <span style={{ fontSize: 11, color: "#9AA2AD" }}>{vi + 1}.</span>
+ <DateInputDMY value={v.date} onChange={e => updateOMVisit(r.id, v.id, "date", e.target.value)} style={{ padding: "5px 6px", fontSize: 11.5 }} />
+ <TextInput value={v.staff} onChange={e => updateOMVisit(r.id, v.id, "staff", e.target.value)} placeholder="Staff who went" style={{ padding: "5px 6px", fontSize: 11.5 }} />
+ <TextInput value={v.note} onChange={e => updateOMVisit(r.id, v.id, "note", e.target.value)} placeholder="What was done / what is still needed" style={{ padding: "5px 6px", fontSize: 11.5 }} />
+ <button onClick={() => removeOMVisit(r.id, v.id)} style={{ border: "none", background: "none", cursor: "pointer", color: "#C24141", padding: 0 }}><Trash2 size={13} /></button>
+ </div>
+ ))}
+ <button onClick={() => addOMVisit(r.id)} style={{ ...btnGhost, alignSelf: "flex-start", padding: "4px 10px", fontSize: 11.5 }}><Plus size={12}/> Add Visit</button>
+ </div>
  <Field label="Resolved Date (fill in once done)"><DateInputDMY value={r.resolvedDate} onChange={e => updateOM(r.id, "resolvedDate", e.target.value)} style={{ maxWidth: 200 }} /></Field>
  </div>
  ))}
@@ -6094,12 +6177,14 @@ function CaseDetailReadOnly({ c, isAgentView, logDoc, actorName }) {
  {c.om.records.map(r => (
  <div key={r.id} style={{ border: "1px solid #F0ECE1", borderRadius: 10, padding: 10, fontSize: 13 }}>
  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
- <Badge color="#C24141">{issueLabel(r)}</Badge>
+ <span><Badge color="#C24141">{issueLabel(r)}</Badge>{r.urgent && <span style={{ marginLeft: 6, color: "#C24141", fontWeight: 800, fontSize: 12 }}>URGENT</span>}</span>
  <span style={{ color: r.resolvedDate ? "#3C8C63" : "#D98C3D", fontWeight: 600, fontSize: 12 }}>
  {r.resolvedDate ? ` Resolved ${fmtDateFull(r.resolvedDate)}` : "In Progress"}
  </span>
  </div>
  <div style={{ color: "#1B2430", marginBottom: 4 }}>{r.issueDetail || "-"}</div>
+ {(r.visits || []).length > 0 && <div style={{ marginBottom: 4, fontSize: 12.5 }}><b>Visits ({r.visits.length}):</b> {r.visits.map(v => `${v.date ? fmtDate(v.date) : "-"}${v.staff ? ` ${v.staff}` : ""}${v.note ? ` - ${v.note}` : ""}`).join(" | ")}</div>}
+ {(r.handledBy || r.actionTaken) && <div style={{ color: "#1B2430", marginBottom: 4, fontSize: 12.5 }}>{r.handledBy && <span><b>In charge:</b> {r.handledBy} &nbsp;</span>}{r.actionTaken && <span><b>Action:</b> {r.actionTaken}</span>}</div>}
  <div style={{ color: "#6B7686", fontFamily: "'IBM Plex Mono', monospace", fontSize: 12 }}>
  Reported: {r.reportDate ? fmtDateFull(r.reportDate) : "-"} → Scheduled: {r.scheduledDate ? fmtDateFull(r.scheduledDate) :" Pending"}
  </div>
