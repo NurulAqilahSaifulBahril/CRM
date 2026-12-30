@@ -1850,6 +1850,60 @@ function buildTnbReportDoc(startDate, endDate, cases) {
  return { title: `TNB Application Report ${startDate}~${endDate}`, html };
 }
 
+// O&M for a period (default: this month): counts new, resolved, in progress and not handled yet.
+// In progress / not handled are measured as of the end of the selected period.
+function buildOMMonthlyReportDoc(startDate, endDate, cases) {
+ const today = todayISO();
+ const daysBetween = (a, b) => Math.floor((Date.parse(b) - Date.parse(a)) / 86400000);
+ const handled = (r) => !!(r.handledBy || r.scheduledDate || r.actionTaken || (r.visits || []).length);
+ const KEYS = [["Roof Leak", "ROOF LEAK"], ["Power Trip", "POWER TRIP"], ["Inverter Fault", "INVERTER FAULT"], ["Generation", "GENERATION"], ["Wiring", "WIRING"], ["Panel Performance Drop", "PANEL"], ["Other", "OTHER"]];
+ const catOf = (r) => KEYS.some(k => k[0] === r.issueType && k[0] !== "Other") ? r.issueType : "Other";
+ const all = [];
+ cases.forEach(c => (c.om.records || []).forEach(r => {
+  const isNew = inRange(r.reportDate, startDate || null, endDate || null);
+  const isResolved = !!r.resolvedDate && inRange(r.resolvedDate, startDate || null, endDate || null);
+  const openAtEnd = (!endDate || (r.reportDate && r.reportDate <= endDate)) && (!r.resolvedDate || (endDate && r.resolvedDate > endDate));
+  if (!isNew && !isResolved && !openAtEnd) return;
+  const status = isResolved ? "resolved" : openAtEnd ? (handled(r) ? "progress" : "nothandled") : "";
+  all.push({ c, r, isNew, isResolved, status, cat: catOf(r) });
+ }));
+ const cnt = (f) => all.filter(f).length;
+ const sumRow = (label, f, bold) => {
+  const n = cnt(x => f(x) && x.isNew), rs = cnt(x => f(x) && x.isResolved), ip = cnt(x => f(x) && x.status === "progress"), nh = cnt(x => f(x) && x.status === "nothandled");
+  const t = (v) => bold ? `<b>${v}</b>` : v;
+  return trHtml([t(label), t(n), t(rs), t(ip), nh ? `<b style="color:#C62828;">${nh}</b>` : "0"], bold ? "background:#E8EEF5;" : "");
+ };
+ const sumHtml = styledTable(["Issue Type", "New (reported)", "Resolved", "In Progress", "Not Handled Yet"],
+  KEYS.map(([k, label]) => sumRow(label, x => x.cat === k)).join("") + sumRow("TOTAL", () => true, true));
+ const resolvedList = all.filter(x => x.isResolved && x.r.reportDate);
+ const avgDays = resolvedList.length ? (resolvedList.reduce((t, x) => t + daysBetween(x.r.reportDate, x.r.resolvedDate), 0) / resolvedList.length).toFixed(1) : "-";
+ const urgentN = cnt(x => x.r.urgent && (x.isNew || x.status === "progress" || x.status === "nothandled"));
+ const HEADS = ["Customer / Contact / Address", "System / Inverter", "Issue", "Reported", "Resolved", "Days", "Person in Charge", "Action Taken", "Admin Notes"];
+ const rowHtml = (x) => {
+  const { c, r } = x;
+  const days = r.reportDate ? daysBetween(r.reportDate, r.resolvedDate && x.isResolved ? r.resolvedDate : (endDate && endDate < today ? endDate : today)) : 0;
+  const label = KEYS.find(k => k[0] === x.cat)[1];
+  return trHtml([
+   `<b>${c.customerName || "-"}</b>${x.isNew ? ` <span style="background:#2C5F8A;color:#fff;font-size:9px;padding:0 3px;">NEW</span>` : ""}<br/>Tel: ${c.customerPhone || "-"}<br/><span style="color:#444;">${c.installAddress || "-"}</span>`,
+   `<b style="color:#C62828;">${c.pkg.systemType || "-"}</b><br/>${inverterSpecText(c) || "-"}`,
+   `${r.urgent ? `<b style="color:#C62828;">URGENT</b><br/>` : ""}<b>${x.cat === "Other" ? `OTHER: ${r.issueOther || "NOT SPECIFIED"}` : label}</b>${r.issueDetail ? `<br/><span style="color:#444;">${r.issueDetail}</span>` : ""}`,
+   r.reportDate ? fmtDate(r.reportDate) : "-", r.resolvedDate ? fmtDate(r.resolvedDate) : "-", `${days}`,
+   r.handledBy || "-", [omVisitsHtml(r), r.actionTaken || ""].filter(Boolean).join("<br/>") || (x.status === "nothandled" ? `<span style="color:#C62828;">Nothing recorded</span>` : "-"), (c.om.note || "").trim() || "-",
+  ], x.status === "nothandled" ? "background:#FBEAEA;" : "");
+ };
+ const byOrder = (a, b) => KEYS.findIndex(k => k[0] === a.cat) - KEYS.findIndex(k => k[0] === b.cat) || (a.r.reportDate || "").localeCompare(b.r.reportDate || "");
+ const block = (title, color, list) => list.length ? `<div style="margin-top:16px;padding:7px 10px;background:${color};color:#fff;font-weight:bold;font-size:13px;">${title} &nbsp;—&nbsp; ${list.length}</div>${styledTable(HEADS, list.sort(byOrder).map(rowHtml).join(""))}` : "";
+ const html = `${landscapeStyle()}<div class="eternalgy-wide">${buildLetterheadHtml()}<h1 style="font-size:18px;margin:14px 0 6px;">O&M Monthly Report &nbsp;—&nbsp; ${dateRangeLabel(startDate, endDate)}</h1>
+ <div style="font-size:11px;color:#666;margin-bottom:6px;">*New = reported in this period. Resolved = Resolved Date in this period. In Progress = still open at the end of the period and someone is on it (Person in Charge, Scheduled Date, a Visit or Action Taken filled in). Not Handled Yet = still open and none of those is filled in. A record can be both New and Resolved.</div>
+ <div style="font-size:13px;margin:6px 0;">New: <b>${cnt(x => x.isNew)}</b> &nbsp;|&nbsp; Resolved: <b>${cnt(x => x.isResolved)}</b> &nbsp;|&nbsp; In Progress: <b>${cnt(x => x.status === "progress")}</b> &nbsp;|&nbsp; Not Handled Yet: <b style="color:#C62828;">${cnt(x => x.status === "nothandled")}</b> &nbsp;|&nbsp; Avg days to resolve: <b>${avgDays}</b>${urgentN ? ` &nbsp;|&nbsp; <span style="color:#C62828;">URGENT: <b>${urgentN}</b></span>` : ""}</div>
+ ${sumHtml}
+ ${block("NOT HANDLED YET (open, nobody on it)", "#C24141", all.filter(x => x.status === "nothandled"))}
+ ${block("IN PROGRESS", "#D98C3D", all.filter(x => x.status === "progress"))}
+ ${block("RESOLVED IN THIS PERIOD", "#3C8C63", all.filter(x => x.status === "resolved"))}
+ ${all.length ? "" : `<div style="padding:14px 0;color:#999;">No O&M records in this period.</div>`}</div>`;
+ return { title: `O&M Monthly Report ${startDate || ""}~${endDate || ""}`, html };
+}
+
 function buildOMReportDoc(cases) {
  const rows = [];
  cases.forEach(c => {
@@ -6302,6 +6356,7 @@ function Dashboard({ cases, itemDirectory, docLogs, agentDirectory, deliveryOrde
  <ReportBtn onClick={() => printReport(buildSixtyPaidCountdownReportDoc(reportCases))}>60%+ Paid (35-day countdown)</ReportBtn>
  <ReportBtn onClick={() => printReport(buildPendingJobReportDoc(reportCases))}>Pending Installation Jobs</ReportBtn>
  <ReportBtn onClick={() => printReport(buildOMReportDoc(reportCases))}>O&M Report</ReportBtn>
+ <ReportBtn onClick={() => printReport(buildOMMonthlyReportDoc(rangeStart, rangeEnd, reportCases))}>O&amp;M Monthly Report (New / Resolved / In Progress)</ReportBtn>
  <ReportBtn onClick={() => printReport(buildPropertyTypeSummaryDoc(rangeStart, rangeEnd, reportCases))}>Property Type Summary</ReportBtn>
  </ReportGroup>
  {/* Warehouse sits on its own — purchasing and goods movement are a different job from
